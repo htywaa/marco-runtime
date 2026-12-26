@@ -1,10 +1,28 @@
+// 中文：由登记的物理方程构造当前积分系统。事件和换基都从已接受检查点开始，试探不得污染对外状态。
+// English: Build the active integration system from registered physical equations. Events and basis changes start at accepted checkpoints and isolate trial state.
 #ifdef SUNDIALS_ENABLE
 
 #include "marco/Runtime/Solvers/IDA/Instance.h"
+#include "SubBlockViewV1.h"
+#include "../DimensionlessScaling.h"
+#include "ConstraintExecutionRuntime.h"
+#include "SchurProjection.h"
+#include "C2ReconstructionRuntime.h"
+#include "FixedTimeExecution.h"
+#include "IntegrationKrylov.h"
+#include "StructuredInvocation.h"
+#include "AugmentedLinearSolver.h"
+#include "DeviceExecutionBackend.h"
+#include "DirectTraversal.h"
+#include "marco/Runtime/Solvers/IDA/AlgebraicExecution.h"
+#include "marco/Runtime/Solvers/IDA/InitialAlgebraicPredictor.h"
 #include "marco/Runtime/Simulation/Options.h"
 #include "marco/Runtime/Solvers/IDA/Options.h"
 #include "marco/Runtime/Solvers/IDA/Profiler.h"
 #include "marco/Runtime/Solvers/KINSOL/Instance.h"
+#include "marco/Runtime/Solvers/IDA/DirectStorage.h"
+#include "ContiguousVarRun.h"
+#include "marco/Runtime/Solvers/KINSOL/Options.h"
 #include "marco/Runtime/Support/MemoryManagement.h"
 #include <algorithm>
 #include <atomic>
@@ -32,234 +50,19 @@ using namespace ::marco::runtime::sundials::ida;
 //===---------------------------------------------------------------------===//
 
 namespace marco::runtime::sundials::ida {
-// 中文：运行期 IDA 探针，用于定位 residual/Jacobian/初始化耗时和并行遍历
-// 进度；默认关闭，设置 MARCO_RUNTIME_IDA_PROBE=0 也视为关闭。
-// English: Runtime IDA probe for residual, Jacobian, initialization timing, and
-// parallel traversal progress. It is disabled by default, and
-// MARCO_RUNTIME_IDA_PROBE=0 is treated as disabled.
-static bool isRuntimeIDAProbeEnabled() {
-  static const bool enabled = []() {
-    const char *value = std::getenv("MARCO_RUNTIME_IDA_PROBE");
-    return value != nullptr && value[0] != '\0' && value[0] != '0';
-  }();
-
-  return enabled;
+#include "SparseRowLookup.inc"
+// 中文：私有生成钩子可选；旧模型与旧运行库仍使用自带栈空间的回调。
+// Optional private code-generation hook. Older models and old runtimes
+// retain the original callback with its own stack storage.
+extern "C" void *_MidaBorrowStablePointValuesV1(const void *layout, uint64_t words) {
+  return CallbackFrames::borrow(layout, words);
 }
-
-enum class Stage6GRuntimeProbeMode { Off, Summary, Trace, Invalid };
-
-static Stage6GRuntimeProbeMode getStage6GRuntimeProbeMode() {
-  // 中文：summary 只维护峰值证书，trace 额外记录 accepted/output 样本；非法值
-  // 保留为独立状态，由初始化阶段给出确定性诊断，而非静默关闭 probe。
-  // English: Summary retains peak certificates only, while trace also records
-  // accepted/output samples. Invalid values remain explicit so initialization
-  // diagnoses them deterministically instead of silently disabling the probe.
-  static const Stage6GRuntimeProbeMode mode = []() {
-    const char *value = std::getenv("MARCO_STAGE6G_RUNTIME_PROBE");
-    if (!value || value[0] == '\0') {
-      return Stage6GRuntimeProbeMode::Off;
-    }
-    if (std::string(value) == "summary") {
-      return Stage6GRuntimeProbeMode::Summary;
-    }
-    if (std::string(value) == "trace") {
-      return Stage6GRuntimeProbeMode::Trace;
-    }
-    return Stage6GRuntimeProbeMode::Invalid;
-  }();
-  return mode;
-}
-
-static bool isStage6GRuntimeProbeEnabled() {
-  Stage6GRuntimeProbeMode mode = getStage6GRuntimeProbeMode();
-  return mode == Stage6GRuntimeProbeMode::Summary ||
-         mode == Stage6GRuntimeProbeMode::Trace;
-}
-
-static bool isConstraintBasisSwitchDisabled() {
-  static const bool disabled = []() {
-    const char *value = std::getenv("MARCO_STAGE6G_DISABLE_BASIS_SWITCH");
-    return value != nullptr && value[0] != '\0' && value[0] != '0';
-  }();
-  return disabled;
-}
+#include "RuntimeDiagnosticsConfig.inc"
 
 static uint64_t elapsedMillisecondsSince(
     std::chrono::steady_clock::time_point start) {
   auto elapsed = std::chrono::steady_clock::now() - start;
   return std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
-}
-
-static const char *getParallelIterationKindName(
-    EquationsParallelIterationKind kind) {
-  switch (kind) {
-  case EquationsParallelIterationKind::Residuals:
-    return "residual";
-  case EquationsParallelIterationKind::Jacobian:
-    return "Jacobian";
-  }
-
-  return "unknown";
-}
-
-struct IDAInstance::C2KernelRegistration {
-  MarcoC2KernelV1 descriptor{};
-  std::vector<const void *> residuals,jacobians,getters,setters;
-  std::vector<uint64_t> matched;
-};
-
-bool IDAInstance::registerC2KernelV1(const MarcoC2KernelV1 &d) {
-  const auto key=std::make_tuple(d.domain,d.epoch,d.component);
-  if (initialized || d.version!=1 || d.descriptorBytes!=sizeof(MarcoC2KernelV1) ||
-      !d.rows || d.rows>16 || d.scratchBytes>65536 ||
-      c2Kernels.size()>=8 || c2KernelRows+d.rows>64 || c2Kernels.count(key) ||
-      !constraintExecutionEpochGroups.count(key) ||
-      !d.residuals || !d.jacobians || !d.getters || !d.setters || !d.matchedColumns ||
-      !d.residual || !d.jacobian || !d.install || !d.read || !d.health || !d.solve)
-    return false;
-  // 中文：这是已有 epoch 注册的有界只读视图，适配器不做匹配、support 传播或重新分组。
-  // A bounded read-only view of the existing epoch registrations; no matching,
-  // support propagation or grouping is performed by this adapter.
-  std::vector<Variable> variables;
-  std::vector<Equation> equations;
-  for(const auto &v:constraintExecutionEpochVariables)
-    if(std::make_tuple(v.domainId,v.epochId,v.executionGroupId)==key && v.owner=="local")
-      variables.push_back(v.variable);
-  for(const auto &e:constraintExecutionEpochEquations)
-    if(std::make_tuple(e.domainId,e.epochId,e.executionGroupId)==key && e.owner=="local")
-      equations.push_back(e.equation);
-  std::sort(variables.begin(),variables.end());
-  std::sort(equations.begin(),equations.end());
-  const auto n=d.rows;
-  if(variables.size()!=n || equations.size()!=n ||
-      std::adjacent_find(variables.begin(),variables.end())!=variables.end() ||
-      std::adjacent_find(equations.begin(),equations.end())!=equations.end()) return false;
-  uint64_t matchedMask=0;
-  for(uint64_t row=0;row<n;++row) {
-    auto v=variables[row];auto e=equations[row];
-    if(v>=algebraicAndStateVariablesGetters.size() || e>=residualFunctions.size() ||
-       getVariableFlatSize(v)!=1 || getDeclaredEquationFlatSize(e)!=1 ||
-       reinterpret_cast<const void *>(algebraicAndStateVariablesGetters[v])!=d.getters[row] ||
-       reinterpret_cast<const void *>(algebraicAndStateVariablesSetters[v])!=d.setters[row] ||
-       reinterpret_cast<const void *>(residualFunctions[e])!=d.residuals[row] ||
-       d.matchedColumns[row]>=n || (matchedMask&(uint64_t(1)<<d.matchedColumns[row])))
-      return false;
-    auto proof=scalarPolynomials.find(e);
-    if(proof==scalarPolynomials.end() ||
-       proof->second.matched!=variables[d.matchedColumns[row]]) return false;
-    matchedMask|=uint64_t(1)<<d.matchedColumns[row];
-    for(uint64_t col=0;col<n;++col) {
-      const bool accessed=e<variableAccesses.size() && std::any_of(
-          variableAccesses[e].begin(),variableAccesses[e].end(),
-          [&](const auto &access) { return access.first==variables[col]; });
-      const void *callback=accessed && e<jacobianFunctions.size() && variables[col]<jacobianFunctions[e].size()
-          ? reinterpret_cast<const void *>(jacobianFunctions[e][variables[col]].first):nullptr;
-      if(callback!=d.jacobians[row*n+col]) return false;
-    }
-  }
-  auto entry=std::make_unique<C2KernelRegistration>();
-  entry->descriptor=d;
-  entry->residuals.assign(d.residuals,d.residuals+n);
-  entry->jacobians.assign(d.jacobians,d.jacobians+n*n);
-  entry->getters.assign(d.getters,d.getters+n);
-  entry->setters.assign(d.setters,d.setters+n);
-  entry->matched.assign(d.matchedColumns,d.matchedColumns+n);
-  entry->descriptor.residuals=entry->residuals.data();
-  entry->descriptor.jacobians=entry->jacobians.data();
-  entry->descriptor.getters=entry->getters.data();
-  entry->descriptor.setters=entry->setters.data();
-  entry->descriptor.matchedColumns=entry->matched.data();
-  c2KernelRows+=n;
-  c2Kernels.emplace(key,std::move(entry));
-  return true;
-}
-
-extern "C" void _MidaRegisterC2KernelV1(void *owner,const MarcoC2KernelV1 *descriptor) {
-  if (!owner || !descriptor ||
-      !static_cast<IDAInstance *>(owner)->registerC2KernelV1(*descriptor)) {
-    std::cerr << "[IDA] c2_kernel_v1_invalid_version_or_binding" << std::endl;
-    std::abort();
-  }
-}
-
-
-struct IDAInstance::ConstraintComponentExecutionRuntime {
-  // 中文：一个 runtime execution group 可包含多个语义 component，并拥有一个
-  // 稀疏 local closure、DAG 依赖、condition block 与 Schur 响应缓存。
-  // English: One runtime execution group may contain several semantic
-  // components and owns one sparse local closure, DAG dependencies, condition
-  // block, and Schur-response cache.
-  uint64_t executionGroupId{0};
-  std::set<uint64_t> semanticComponentIds;
-  std::optional<ConstraintSwitchScope> switchScope;
-  std::vector<uint64_t> dependencies;
-  uint64_t topologicalOrder{0};
-  uint64_t stateSetId{0};
-  uint64_t createdBasisEpoch{0};
-  std::unique_ptr<kinsol::KINSOLInstance> solver;
-  std::vector<Variable> globalVariables;
-  std::vector<Equation> globalEquations;
-  std::vector<Equation> outerEquations;
-  std::map<Variable, Variable> localVariableIds;
-  std::map<Equation, Equation> localEquationIds;
-  std::map<Variable, uint64_t> localVariableOffsets;
-  std::map<Equation, uint64_t> localEquationOffsets;
-  std::vector<JacobianColumn> localScalarColumns;
-  std::vector<std::pair<Equation, std::vector<int64_t>>> localScalarRows;
-  std::vector<JacobianColumn> outerCouplingColumns;
-  std::map<JacobianColumn, uint64_t> localColumnIndices;
-  std::map<JacobianColumn, std::vector<double>> totalResponses;
-  std::vector<uint64_t> localRowComponents;
-  std::map<JacobianColumn, uint64_t> localColumnComponents;
-  std::map<uint64_t, std::vector<JacobianColumn>>
-      componentOuterCouplingColumns;
-  std::map<JacobianFunction, std::vector<uint64_t>> couplingSeeds;
-  std::vector<uint64_t> conditionRows;
-  std::vector<uint64_t> conditionColumns;
-  uint64_t localScalars{0};
-  bool scalingConfigured{false};
-  uint64_t localSolveAttempts{0};
-  uint64_t localSolveSuccesses{0};
-  uint64_t localSolveRecoverableFailures{0};
-  uint64_t localSolveFatalFailures{0};
-  uint64_t localNonlinearIterations{0};
-  bool generatedC2Kernel{false};
-  uint64_t generatedHealthCertificates{0};
-  double maximumLocalResidual{0};
-  double maximumLocalResidualTime{0};
-  double maximumCondition{0};
-  double maximumConditionTime{0};
-  double maximumChartCondition{0};
-  double maximumLocalClosureCondition{0};
-  double maximumResponseAmplification{0};
-  double maximumResponseAmplificationTime{0};
-  ConstraintBasisHealthCertificate lastHealthCertificate;
-  uint64_t schurFactorizations{0};
-  uint64_t schurRightHandSides{0};
-  uint64_t schurScalarJacobianCalls{0};
-  uint64_t schurFillEntries{0};
-  struct ResidualStatistics {
-    uint64_t evaluations{0};
-    uint64_t nonfinite{0};
-    double maximum{0};
-    double scaledMaximum{0};
-  };
-  ResidualStatistics preResidual, postResidual, failedResidual;
-};
-
-static void printParallelIterationStats(
-    EquationsParallelIterationKind kind,
-    const std::vector<profiling::ParallelThreadWorkStats> &threadWork,
-    const std::vector<std::thread::id> &threadIds) {
-  std::cerr << "[IDA] " << getParallelIterationKindName(kind)
-            << " parallel iteration work" << std::endl;
-
-  for (size_t i = 0, e = threadWork.size(); i < e; ++i) {
-    std::cerr << "  worker " << i << " (thread " << threadIds[i]
-              << "): chunks=" << threadWork[i].chunks
-              << ", scalar equations=" << threadWork[i].scalarEquations
-              << std::endl;
-  }
 }
 
 ConstraintConditionEstimate
@@ -399,38 +202,27 @@ bool shouldRequestConstraintStateSetSwitch(
           estimate.oneNormCondition >= switchHysteresisLimit);
 }
 
+
 ConstraintBasisHealthAction classifyConstraintBasisHealth(
     const ConstraintBasisHealthCertificate &certificate,
     bool failedLocalTrial) {
-  constexpr double responseHardLimit = 1e8;
-  constexpr double responseSwitchLimit = 1e4;
-  // 中文：切换依据是 chart、完整 local closure 与 Schur response amplification
-  // 的联合证书；单独一个未经缩放的坐标条件数不构成充分触发条件。
-  // English: Switching uses a joint certificate over chart conditioning, full
-  // local closure, and Schur response amplification. One unscaled coordinate
-  // condition number is not sufficient evidence by itself.
-  bool conditionUnsafe =
-      requiresDynamicStateSelection(certificate.chart, failedLocalTrial) ||
-      requiresDynamicStateSelection(certificate.localClosure,
-                                    failedLocalTrial);
-  bool responseUnsafe =
-      certificate.responseAvailable &&
-      (!std::isfinite(certificate.responseAmplification) ||
-       certificate.responseAmplification >= responseHardLimit);
-  if (conditionUnsafe || responseUnsafe) {
-    return ConstraintBasisHealthAction::Unsafe;
-  }
-  bool conditionRequestsSwitch =
-      shouldRequestConstraintStateSetSwitch(certificate.chart,
-                                            failedLocalTrial) ||
-      shouldRequestConstraintStateSetSwitch(certificate.localClosure,
-                                            failedLocalTrial);
-  bool responseRequestsSwitch =
-      certificate.responseAvailable &&
-      certificate.responseAmplification >= responseSwitchLimit;
-  return conditionRequestsSwitch || responseRequestsSwitch
-             ? ConstraintBasisHealthAction::RequestSwitch
-             : ConstraintBasisHealthAction::Accept;
+  // 中文：既有公开C++接口和原联合chart语义保持不变。
+  // Preserve the existing symbol and joint-chart contract for all old callers.
+  return classifyExecutionHealth(certificate, failedLocalTrial, true);
+}
+
+ConstraintBasisHealthAction classifyConstraintReconstructionHealth(
+    const ConstraintReconstructionHealthCertificate &certificate,
+    bool failedLocalTrial,bool hasCoordinateChart) {
+  // 中文：相同数值政策作用于新表示的实际反馈闭包；不写回V1证书。
+  // Apply the same numeric policy to the actual reconstructed feedback
+  // closure. Never store this result in a V1 full-closure field.
+  ConstraintBasisHealthCertificate applicable;
+  applicable.chart=certificate.composedChart;
+  applicable.localClosure=certificate.feedback;
+  applicable.responseAmplification=certificate.feedbackResponseAmplification;
+  applicable.responseAvailable=certificate.responseAvailable;
+  return classifyExecutionHealth(applicable,failedLocalTrial,hasCoordinateChart);
 }
 
 IDARestartRecoveryState createIDARestartRecoveryState(
@@ -524,6 +316,15 @@ std::optional<double> getMaximumConstraintSwitchScopeCondition(
   return result;
 }
 
+static auto constraintExecutionEpochOrdering(
+    const ConstraintExecutionEpochCandidate &candidate) {
+  return std::tuple(candidate.preferDummyScalars,
+                    candidate.defaultDummyScalars,
+                    std::numeric_limits<uint64_t>::max() -
+                        candidate.avoidDummyScalars,
+                    candidate.condition, candidate.epochId);
+}
+
 std::optional<uint64_t> selectConstraintExecutionEpoch(
     const std::vector<ConstraintExecutionEpochCandidate> &candidates) {
   // 中文：只在 safe candidates 中按 stateSelect 软代价、condition 和稳定 ID
@@ -532,18 +333,12 @@ std::optional<uint64_t> selectConstraintExecutionEpoch(
   // and stable ID. Compile-time epoch certificates already enforce hard
   // constraints.
   const ConstraintExecutionEpochCandidate *best = nullptr;
-  auto ordering = [](const ConstraintExecutionEpochCandidate &candidate) {
-    return std::tuple(candidate.preferDummyScalars,
-                      candidate.defaultDummyScalars,
-                      std::numeric_limits<uint64_t>::max() -
-                          candidate.avoidDummyScalars,
-                      candidate.condition, candidate.epochId);
-  };
   for (const ConstraintExecutionEpochCandidate &candidate : candidates) {
     if (!candidate.safe) {
       continue;
     }
-    if (best == nullptr || ordering(candidate) < ordering(*best)) {
+    if (best == nullptr || constraintExecutionEpochOrdering(candidate) <
+                               constraintExecutionEpochOrdering(*best)) {
       best = &candidate;
     }
   }
@@ -620,6 +415,8 @@ IDAInstance::~IDAInstance() {
   // Initialization can reject a late structural certificate after allocating
   // vectors but before IDACreate. Release only resources actually constructed.
   if (idaMemory) IDAFree(&idaMemory);
+  if (fixedTimeExecution)
+    fixedTimeExecution->integrationCorrector.reset();
   if (linearSolver) SUNLinSolFree(linearSolver);
   if (sparseMatrix) SUNMatDestroy(sparseMatrix);
   if (variablesVector) N_VDestroy(variablesVector);
@@ -1411,7 +1208,7 @@ bool IDAInstance::isLocalEquation(Equation equation) const {
          localConstraintEquations[equation];
 }
 
-bool IDAInstance::prepareConstraintComponentExecutions() {
+bool IDAInstance::buildConstraintComponentExecutions() {
   // 中文：每次执行/epoch 重建时只选择一次；普通模型不在 residual/Jacobian/health 回调内反复探测生成核。
   // Select once per execution/epoch rebuild. Ordinary models do not probe for
   // generated kernels inside their residual/Jacobian/health callbacks.
@@ -1484,13 +1281,20 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
         activeEpochRuntimeExecutionGroupIds.insert(runtimeGroupId);
       }
     }
+    // A handle may be shared by alternative epochs. Mark the complete inactive
+    // registry first, then unmark the active set; registration order must not
+    // let a standby entry hide an already selected handle.
+    // 中文：候选可以共享handle；先标全部候选，再标活动集合，禁止standby覆盖活动身份。
+    for (const auto &descriptor : constraintExecutionEpochVariables)
+      localConstraintVariables[descriptor.variable] = true;
+    for (const auto &descriptor : constraintExecutionEpochEquations)
+      localConstraintEquations[descriptor.equation] = true;
     for (const ConstraintExecutionEpochVariableDescriptor &descriptor :
          constraintExecutionEpochVariables) {
       auto active = activeConstraintStateSets.find(descriptor.domainId);
       auto runtimeGroup = epochRuntimeExecutionGroupIds.find(
           {descriptor.domainId, descriptor.epochId,
            descriptor.executionGroupId});
-      localConstraintVariables[descriptor.variable] = true;
       if (active != activeConstraintStateSets.end() &&
           active->second == descriptor.epochId &&
           runtimeGroup != epochRuntimeExecutionGroupIds.end()) {
@@ -1505,7 +1309,6 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
       auto runtimeGroup = epochRuntimeExecutionGroupIds.find(
           {descriptor.domainId, descriptor.epochId,
            descriptor.executionGroupId});
-      localConstraintEquations[descriptor.equation] = true;
       if (active != activeConstraintStateSets.end() &&
           active->second == descriptor.epochId &&
           runtimeGroup != epochRuntimeExecutionGroupIds.end()) {
@@ -1638,6 +1441,7 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
                   << descriptor.stateSetId << std::endl;
         return false;
       }
+      // 中文：各状态集的专属句柄只在所属集合激活期间有效。
       // Every state-set-specific handle is excluded until its set is active.
       localConstraintVariables[descriptor.variable] = true;
       auto active = activeStateSets.find(descriptor.componentId);
@@ -1763,6 +1567,14 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
           ConstraintSwitchScopeKind::ExecutionDomain,
           std::get<0>(epochGroup->first)};
       execution->stateSetId = std::get<1>(epochGroup->first);
+      auto epoch = constraintExecutionEpochs.find(
+          {execution->switchScope->id, execution->stateSetId});
+      if (epoch == constraintExecutionEpochs.end()) {
+        std::cerr << "stage7d_invalid_execution_epoch_binding group="
+                  << executionGroupId << std::endl;
+        return false;
+      }
+      execution->hasSwitchCandidate = !epoch->second.transitions.empty();
     } else if (groupDescriptor.semanticComponentIds.size() == 1) {
       uint64_t semanticComponent = *groupDescriptor.semanticComponentIds.begin();
       if (auto active = activeStateSets.find(semanticComponent);
@@ -1771,9 +1583,16 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
             ConstraintSwitchScopeKind::SemanticComponent,
             semanticComponent};
         execution->stateSetId = active->second;
+        execution->hasSwitchCandidate =
+            std::any_of(constraintStateSets.begin(), constraintStateSets.end(),
+                        [&](const auto &candidate) {
+                          return candidate.componentId == semanticComponent &&
+                                 candidate.stateSetId != execution->stateSetId;
+                        });
       }
     }
-    execution->solver = std::make_unique<kinsol::KINSOLInstance>();
+    execution->solver.reset(
+        new kinsol::KINSOLInstance(kinsol::KINSOLInstance::Embedded{}));
     execution->solver->setFunctionNormTolerance(
         getOptions().c2FunctionNormTolerance);
     execution->solver->setScaledStepTolerance(
@@ -1859,10 +1678,10 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
         flatSize *= dimension;
       }
       localVariableScalars += flatSize;
-      Variable localVariable = execution->solver->addVariable(
+      Variable localVariable = BoundRegistration::add(*execution->solver,
           shape.size(), shape.data(),
           algebraicAndStateVariablesGetters[globalVariable],
-          algebraicAndStateVariablesSetters[globalVariable], nullptr);
+          algebraicAndStateVariablesSetters[globalVariable]);
       if (globalVariable < variableNominalGetters.size() &&
           variableNominalGetters[globalVariable] != nullptr &&
           !execution->solver->setVariableNominalGetter(
@@ -1919,22 +1738,18 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
       execution->solver->setTimedResidualFunction(
           localEquation, residualFunctions[globalEquation]);
 
-      if (globalEquation >= variableAccesses.size()) {
+      if (globalEquation >= variableAccesses.size() &&
+          globalEquation >= variableRangeAccesses.size()) {
         std::cerr << "stage6gb_component_requires_c3 component="
                   << executionGroupId << " reason=missing_local_access_map"
                   << std::endl;
         return false;
       }
-      for (const auto &[globalVariable, access] :
-           variableAccesses[globalEquation]) {
-        auto localVariableIt =
-            execution->localVariableIds.find(globalVariable);
-        if (localVariableIt == execution->localVariableIds.end()) {
-          continue;
-        }
-        Variable localVariable = localVariableIt->second;
-        execution->solver->addVariableAccess(localEquation, localVariable,
-                                             access);
+      std::set<Variable> registeredJacobians;
+      auto registerJacobian = [&](Variable globalVariable,
+                                  Variable localVariable) {
+        if (!registeredJacobians.insert(globalVariable).second)
+          return true;
         if (globalEquation >= jacobianFunctions.size() ||
             globalVariable >= jacobianFunctions[globalEquation].size() ||
             jacobianFunctions[globalEquation][globalVariable].first ==
@@ -1952,6 +1767,41 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
             localEquation, localVariable, jacobian.first,
             jacobian.second.size(),
             const_cast<uint64_t *>(jacobian.second.data()));
+        return true;
+      };
+      if (globalEquation < variableAccesses.size()) {
+        for (const auto &[globalVariable, access] : variableAccesses[globalEquation]) {
+          auto local = execution->localVariableIds.find(globalVariable);
+          if (local == execution->localVariableIds.end())
+            continue;
+          execution->solver->addVariableAccess(localEquation, local->second, access);
+          if (!registerJacobian(globalVariable, local->second))
+            return false;
+        }
+      }
+      // 中文：真实登记包含映射和范围两种访问，局部闭包必须运输两者。
+      // 仅改全局变量ID为同epoch局部ID，块内坐标／回调／ownership均保持。
+      // Transport both registered access forms into the local closure. Only
+      // global-to-local IDs change within the same epoch; block coordinates,
+      // callbacks and ownership remain unchanged.
+      if (globalEquation < variableRangeAccesses.size()) {
+        for (const auto &[globalVariable, range] : variableRangeAccesses[globalEquation]) {
+          auto local = execution->localVariableIds.find(globalVariable);
+          if (local == execution->localVariableIds.end())
+            continue;
+          using Status = kinsol::KINSOLInstance::RangeAccessRegistration;
+          auto status = execution->solver->addVariableRangeAccess(
+              localEquation, local->second, range, scalarPolynomialBudget);
+          if (status != Status::Registered) {
+            std::cerr << (status == Status::ResourceLimit ? "resource_limit" : "invalid_input")
+                      << ": constraint local range registration group=" << executionGroupId
+                      << " equation=" << globalEquation
+                      << " variable=" << globalVariable << std::endl;
+            return false;
+          }
+          if (!registerJacobian(globalVariable, local->second))
+            return false;
+        }
       }
     }
 
@@ -1984,13 +1834,28 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
     // are fixed index maps. A new epoch builds a new local solver. Ordinary
     // KINSOL callbacks with unknown access purity do not opt into this path.
     execution->solver->requestImmutableAccessLayout();
-    execution->solver->setMaximumNewtonStep(std::max<realtype>(
-        100, 10 * std::sqrt(static_cast<realtype>(localVariableScalars))));
 
     for (uint64_t i = 0; i < execution->localScalarColumns.size(); ++i) {
       execution->localColumnIndices.emplace(
           execution->localScalarColumns[i], i);
     }
+    const auto sourceGroup = epochGroup != epochRuntimeExecutionGroupIds.end() ?
+        epochGroup->first : std::make_tuple(MARCO_C2_ORDINARY_SCOPE_V2,
+            MARCO_C2_ORDINARY_SCOPE_V2,executionGroupId);
+    if (!bindC2RowTransports(*execution,sourceGroup)) {
+      std::cerr << "[IDA] invalid C2 row transport binding group="
+                << executionGroupId << std::endl;
+      return false;
+    }
+    auto executionAccesses = [&](uint64_t row) {
+      if (execution->isTransported(row)) {
+        const auto &t=execution->rowTransports[row];
+        return std::vector<JacobianColumn>{execution->localScalarColumns[t.target],
+                                           execution->localScalarColumns[t.representative]};
+      }
+      const auto &[eq,ix]=execution->localScalarRows[row];
+      return computeAccessedJacobianColumns(eq,ix.data(),true);
+    };
     std::vector<uint64_t> parents(2 * execution->localScalars);
     for (uint64_t i = 0; i < parents.size(); ++i) {
       parents[i] = i;
@@ -2009,19 +1874,38 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
       }
     };
 
+    auto &offsets = execution->externalReadOffsets;
+    auto &externalReads = execution->externalReads;
+    const size_t rowCount = execution->localScalarRows.size();
+    uint64_t offsetBytes;
+    if (rowCount >= offsets.max_size() ||
+        !PreparationAccounting::multiply(rowCount + 1, sizeof(size_t), offsetBytes) ||
+        !chargeRequiredPreparation(rowCount + 1, offsetBytes)) {
+      std::cerr << "[IDA] required preparation resource_failure: local row read offsets\n";
+      return false;
+    }
+    offsets.resize(rowCount + 1);
+    size_t externalCount = 0;
     for (uint64_t row = 0; row < execution->localScalarRows.size(); ++row) {
-      const auto &[equation, equationIndices] =
-          execution->localScalarRows[row];
       bool hasLocalAccess = false;
-      for (const JacobianColumn &column : computeAccessedJacobianColumns(
-               equation, equationIndices.data(), true)) {
+      for (const JacobianColumn &column : executionAccesses(row)) {
         auto localColumn = execution->localColumnIndices.find(column);
         if (localColumn == execution->localColumnIndices.end()) {
+          uint64_t indexBytes;
+          if (externalCount == externalReads.max_size() ||
+              !PreparationAccounting::multiply(column.second.size(), sizeof(uint64_t), indexBytes) ||
+              !chargeRequiredPreparation(1, sizeof(JacobianColumn)) ||
+              !chargeRequiredPreparation(column.second.size(), indexBytes)) {
+            std::cerr << "[IDA] required preparation resource_failure: local row external reads\n";
+            return false;
+          }
+          ++externalCount;
           continue;
         }
         hasLocalAccess = true;
         unite(row, execution->localScalars + localColumn->second);
       }
+      offsets[row + 1] = externalCount;
       if (!hasLocalAccess) {
         std::cerr << "stage6gb_component_requires_c3 component="
                   << executionGroupId
@@ -2078,21 +1962,28 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
     // coupling propagates only within the same local component, avoiding a
     // dense whole-component pattern.
     std::set<JacobianColumn> outerCouplingColumns;
+    externalReads.reserve(externalCount);
     for (uint64_t row = 0; row < execution->localScalarRows.size(); ++row) {
-      const auto &[equation, equationIndices] =
-          execution->localScalarRows[row];
       uint64_t localComponent = execution->localRowComponents[row];
       std::set<JacobianColumn> componentColumns(
           execution->componentOuterCouplingColumns[localComponent].begin(),
           execution->componentOuterCouplingColumns[localComponent].end());
-      for (const JacobianColumn &column : computeAccessedJacobianColumns(
-               equation, equationIndices.data(), true)) {
+      for (JacobianColumn &column : executionAccesses(row)) {
         if (execution->localColumnIndices.find(column) !=
             execution->localColumnIndices.end()) {
           continue;
         }
         componentColumns.insert(column);
         outerCouplingColumns.insert(column);
+        if (externalReads.size() >= offsets[row + 1]) {
+          std::cerr << "[IDA] invalid execution layout: changed local row reads\n";
+          return false;
+        }
+        externalReads.push_back(std::move(column));
+      }
+      if (externalReads.size() != offsets[row + 1]) {
+        std::cerr << "[IDA] invalid execution layout: incomplete local row reads\n";
+        return false;
       }
       execution->componentOuterCouplingColumns[localComponent].assign(
           componentColumns.begin(), componentColumns.end());
@@ -2100,41 +1991,15 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
     execution->outerCouplingColumns.assign(outerCouplingColumns.begin(),
                                            outerCouplingColumns.end());
 
-    auto allocateCouplingSeeds = [&](Equation equation, Variable variable) {
-      if (equation >= jacobianFunctions.size() ||
-          variable >= jacobianFunctions[equation].size()) {
-        return false;
-      }
-      const JacobianFunctionDescriptor &descriptor =
-          jacobianFunctions[equation][variable];
-      if (descriptor.first == nullptr) {
-        return false;
-      }
-      if (execution->couplingSeeds.find(descriptor.first) !=
-          execution->couplingSeeds.end()) {
-        return true;
-      }
-      std::vector<uint64_t> seedIds;
-      MemoryPool &memoryPool =
-          MemoryPoolManager::getInstance().get(memoryPoolId);
-      for (uint64_t seedSize : descriptor.second) {
-        seedIds.push_back(memoryPool.create(seedSize));
-      }
-      execution->couplingSeeds.emplace(descriptor.first, std::move(seedIds));
-      return true;
-    };
-
     for (Equation equation : execution->globalEquations) {
       for (const JacobianColumn &column : execution->outerCouplingColumns) {
-        allocateCouplingSeeds(equation, column.first);
+        if (attachCouplingSeeds(*execution, equation, column.first) ==
+            CouplingSeedStatus::ResourceFailure) {
+          std::cerr << "[IDA] required preparation resource_failure: local seeds\n";
+          return false;
+        }
       }
     }
-    for (Equation equation : execution->outerEquations) {
-      for (Variable variable : execution->globalVariables) {
-        allocateCouplingSeeds(equation, variable);
-      }
-    }
-
     struct ConditionEquationDescriptor {
       Equation equation;
       std::string role;
@@ -2186,6 +2051,12 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
       }
     }
 
+    const size_t writeSlots = conditionEquations.empty()
+        ? 0 : execution->localScalarColumns.size();
+    if (writeSlots && !chargeRequiredPreparation(writeSlots, writeSlots))
+      return false;
+    SliceWriters viewWriters(writeSlots);
+    const auto &[viewDomain, viewEpoch, viewGroup] = sourceGroup;
     for (const ConditionEquationDescriptor &equationDescriptor :
          conditionEquations) {
       if (equationDescriptor.role != "position" &&
@@ -2260,27 +2131,40 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
                   << std::endl;
         return false;
       }
-      uint64_t variableSize = 1;
-      for (uint64_t dimension : variablesDimensions[*matchedVariable]) {
-        variableSize *= dimension;
-      }
-      if (equationSize != variableSize) {
-        std::cerr << "stage6gb_component_requires_c3 group="
-                  << executionGroupId
-                  << " reason=condition_range_size_mismatch equations="
-                  << equationSize << " variables=" << variableSize
-                  << std::endl;
+      const auto &shape = variablesDimensions[*matchedVariable];
+      const auto block = execution->localVariableOffsets.find(*matchedVariable);
+      if (block == execution->localVariableOffsets.end() ||
+          shape.rank() == UINT64_MAX || equationSize > UINT64_MAX / (shape.rank() + 1) ||
+          !chargeRequiredPreparation(equationSize * (shape.rank() + 1)))
+        return false;
+      auto it = c2EquationMatching.find(
+          {viewDomain, viewEpoch, viewGroup, equationDescriptor.equation});
+      const auto *m = it == c2EquationMatching.end() ? nullptr : &it->second;
+      if (!bindSliceRows(viewWriters, *matchedVariable, shape.rank(),
+                         shape.rank() ? &shape[0] : nullptr, block->second,
+                         equationDescriptor.equation, equationOffsetIt->second,
+                         equationSize, execution->localScalarRows,
+                         m ? m->variable : *matchedVariable, m ? m->mapping : nullptr,
+                         execution->conditionRows, execution->conditionColumns)) {
+        std::cerr << "[IDA] invalid condition view group=" << executionGroupId << std::endl;
         return false;
       }
-      uint64_t equationOffset = equationOffsetIt->second;
-      uint64_t variableOffset =
-          execution->localVariableOffsets[*matchedVariable];
-      for (uint64_t i = 0; i < equationSize; ++i) {
-        execution->conditionRows.push_back(equationOffset + i);
-        execution->conditionColumns.push_back(variableOffset + i);
-      }
     }
-    if (execution->conditionRows.empty() ||
+    if (!viewWriters.complete()) {
+      std::cerr << "[IDA] incomplete condition views group=" << executionGroupId << std::endl;
+      return false;
+    }
+    if (execution->conditionRows.empty()) {
+      // 中文：必要注册判定在扫描前记入原必需账本，不能借可选batch余额。
+      // Precharge this required role scan on the existing preparation owner,
+      // independently of optional batch optimization funds.
+      if (!chargeRequiredPreparation(execution->semanticComponentIds.size()) ||
+          !chargeRequiredPreparation(execution->globalVariables.size()))
+        return false;
+      if (isStaticSupportClosure(groupDescriptor, *execution))
+        execution->hasCoordinateChart = false;
+    }
+    if ((execution->hasCoordinateChart && execution->conditionRows.empty()) ||
         execution->conditionRows.size() != execution->conditionColumns.size()) {
       std::cerr << "stage6gb_component_requires_c3 group="
                 << executionGroupId
@@ -2389,12 +2273,28 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
         if (found == scalarPolynomials.end()) { available = false; break; }
         const auto &proof = found->second;
         auto column = execution->localVariableOffsets.find(proof.matched);
-        if (column == execution->localVariableOffsets.end() ||
-            !names.count(proof.matched) || !matches.count(equation) ||
-            names.at(proof.matched) != matches.at(equation)) {
+        if (column == execution->localVariableOffsets.end()) {
           consistent = false;
           break;
         }
+        // The complete producer binding covers ordinary absorbed support;
+        // semantic catalogs deliberately need not name those rows/columns.
+        // Missing evidence declines this optional plan. A contradictory real
+        // M or an available legacy name pair remains a hard binding error.
+        // 中文：复用生产实际M，不能把semantic目录缺项误报为配对矛盾。
+        unsigned lookupWork=1;
+        for (size_t count=c2EquationMatching.size();count;count>>=1) ++lookupWork;
+        if (!charge(lookupWork)) {available=false;break;}
+        auto [domain,epoch,group]=epochGroup!=epochRuntimeExecutionGroupIds.end()
+            ? epochGroup->first : std::make_tuple(MARCO_C2_ORDINARY_SCOPE_V2,
+                MARCO_C2_ORDINARY_SCOPE_V2,execution->executionGroupId);
+        auto actual=c2EquationMatching.find({domain,epoch,group,equation});
+        const bool named=names.count(proof.matched) && matches.count(equation);
+        if ((actual!=c2EquationMatching.end() && actual->second.variable!=proof.matched) ||
+            (named && names.at(proof.matched)!=matches.at(equation))) {
+          consistent=false;break;
+        }
+        if (actual==c2EquationMatching.end() && !named) {available=false;break;}
         if (!charge(proof.terms.size() * (proof.variables.size() + 1) +
                         variableAccesses[equation].size(),
                     proof.terms.size() * sizeof(kinsol::ScalarBlockPlan::Term))) {
@@ -2442,6 +2342,7 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
       }
     }
     if (epochGroup != epochRuntimeExecutionGroupIds.end()) {
+      if (!prepareC2Reconstruction(*execution,epochGroup->first)) return false;
       auto kernel=c2Kernels.find(epochGroup->first);
       if (kernel!=c2Kernels.end()) {
         if (!execution->solver->bindC2KernelV1(kernel->second->descriptor)) {
@@ -2450,6 +2351,9 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
         }
         execution->generatedC2Kernel=execution->solver->hasC2KernelV1();
       }
+    } else if (!prepareC2Reconstruction(*execution,
+        {MARCO_C2_ORDINARY_SCOPE_V2,MARCO_C2_ORDINARY_SCOPE_V2,execution->executionGroupId})) {
+      return false;
     }
     constraintComponentExecutions.push_back(std::move(execution));
   }
@@ -2528,82 +2432,131 @@ bool IDAInstance::prepareConstraintComponentExecutions() {
       }
       columns.assign(propagated.begin(), propagated.end());
     }
+    // The dependency closure above can replace or enlarge the direct outer
+    // columns. Bind reconstruction input storage only to this final layout.
+    // 中文：跨组依赖传播会替换／增加直接外部列；缓冲区只绑定最终闭合布局。
+    if (!execution.indexExterior(localColumnOwners,[&](uint64_t w,uint64_t bytes){
+          return chargeRequiredPreparation(w,bytes);
+        }) || !finalizeC2ReconstructionInputs(execution)) return false;
   }
 
-  std::set<Equation> allOuterEquations;
-  for (const auto &execution : constraintComponentExecutions) {
-    allOuterEquations.insert(execution->outerEquations.begin(),
-                             execution->outerEquations.end());
-  }
-  auto allocateCouplingSeeds =
-      [&](ConstraintComponentExecutionRuntime &execution, Equation equation,
-          Variable variable) {
-        if (equation >= jacobianFunctions.size() ||
-            variable >= jacobianFunctions[equation].size()) {
-          return false;
-        }
-        const JacobianFunctionDescriptor &descriptor =
-            jacobianFunctions[equation][variable];
-        if (descriptor.first == nullptr) {
-          return false;
-        }
-        if (execution.couplingSeeds.find(descriptor.first) !=
-            execution.couplingSeeds.end()) {
+  // 中文：先按注册句柄排除不相关族，不能让独立大数组触发局部C2逐行分析。
+  // 未提供访问描述符时保持保守；精确列／owner仍由原访问器决定。
+  // English: Reject unrelated families by registered handles before row
+  // expansion. Missing access metadata remains conservative. The existing
+  // evaluator and owner map still decide the exact columns and owners.
+  auto mayReadLocal = [&](Equation equation) {
+    if (!precomputedAccesses)
+      return true;
+    if (equation < variableAccesses.size())
+      for (const auto &access : variableAccesses[equation])
+        if (isLocalVariable(access.first))
           return true;
+    if (equation < variableRangeAccesses.size())
+      for (const auto &access : variableRangeAccesses[equation])
+        if (isLocalVariable(access.first))
+          return true;
+    return false;
+  };
+  // 中文：实际相关族的展开费用独立于可选batch账本；按原注册描述符预付。
+  // English: Precharge relevant expansion from registered descriptors, owned
+  // by required preparation rather than the optional batch budget.
+  auto chargeOuterAccesses = [&](Equation equation) {
+    const uint64_t rows = getDeclaredEquationFlatSize(equation);
+    auto charge = [&](Variable variable, uint64_t columns) {
+      const uint64_t rank = getVariableRank(variable);
+      const uint64_t bytes = 2 * sizeof(JacobianColumn) +
+                             3 * sizeof(void *) +
+                             2 * rank * sizeof(uint64_t);
+      if (columns > std::numeric_limits<uint64_t>::max() / std::max(rows, uint64_t{1}))
+        return false;
+      const uint64_t count = columns * rows;
+      if (count > std::numeric_limits<uint64_t>::max() /
+                      std::max(bytes, rank + 1))
+        return false;
+      return chargeRequiredPreparation(count * (rank + 1), count * bytes);
+    };
+    if (!precomputedAccesses) {
+      for (Variable variable = 0; variable < getNumOfArrayVariables(); ++variable) {
+        uint64_t columns = 1;
+        for (uint64_t extent : variablesDimensions[variable]) {
+          if (extent && columns > std::numeric_limits<uint64_t>::max() / extent)
+            return false;
+          columns *= extent;
         }
-        std::vector<uint64_t> seedIds;
-        MemoryPool &memoryPool =
-            MemoryPoolManager::getInstance().get(memoryPoolId);
-        for (uint64_t seedSize : descriptor.second) {
-          seedIds.push_back(memoryPool.create(seedSize));
+        if (!charge(variable, columns))
+          return false;
+      }
+    } else {
+      if (equation < variableAccesses.size())
+        for (const auto &access : variableAccesses[equation])
+          if (!charge(access.first, 1)) return false;
+      if (equation < variableRangeAccesses.size()) {
+        for (const auto &[variable, range] : variableRangeAccesses[equation]) {
+          uint64_t columns = 1;
+          for (const auto &axis : range) {
+            const uint64_t extent = axis.end <= axis.begin ? 0 :
+                static_cast<uint64_t>(axis.end) -
+                static_cast<uint64_t>(axis.begin);
+            if (extent && columns > std::numeric_limits<uint64_t>::max() / extent)
+              return false;
+            columns *= extent;
+          }
+          if (!charge(variable, columns)) return false;
         }
-        execution.couplingSeeds.emplace(descriptor.first, std::move(seedIds));
-        return true;
-      };
-
-  for (const auto &executionPtr : constraintComponentExecutions) {
-    ConstraintComponentExecutionRuntime &execution = *executionPtr;
-    std::set<Equation> ownedOuter(execution.outerEquations.begin(),
-                                  execution.outerEquations.end());
-    for (Equation equation : allOuterEquations) {
-      bool accessesLocal = false;
-      std::set<Variable> accessedLocalVariables;
+      }
+    }
+    return chargeRequiredPreparation(1, 2 * sizeof(Equation) *
+                                      constraintComponentExecutions.size());
+  };
+  if (!constraintComponentExecutions.empty()) {
+    for (Equation equation = 0; equation < getNumOfVectorizedEquations();
+         ++equation) {
+      if (isLocalEquation(equation) || !getDeclaredEquationFlatSize(equation))
+        continue;
+      if (!chargeRequiredPreparation(1))
+        return false;
+      if (!mayReadLocal(equation)) {
+        ++preparationSkippedFamilies;
+        continue;
+      }
+      if (!chargeOuterAccesses(equation)) {
+        std::cerr << "[IDA] required preparation resource_failure: outer consumers\n";
+        return false;
+      }
       std::vector<int64_t> equationIndices;
       getEquationBeginIndices(equation, equationIndices);
       do {
+        ++preparationVisitedRows;
         for (const JacobianColumn &column :
              computeAccessedJacobianColumns(equation,
                                             equationIndices.data(), true)) {
-          if (execution.localColumnIndices.find(column) !=
-              execution.localColumnIndices.end()) {
-            accessesLocal = true;
-            accessedLocalVariables.insert(column.first);
+          auto owner = localColumnOwners.find(column);
+          if (owner == localColumnOwners.end())
+            continue;
+          auto &execution = *owner->second.first;
+          auto &consumers = execution.outerResidualConsumers;
+          if (consumers.empty() || consumers.back() != equation)
+            consumers.push_back(equation);
+          // 中文：R_z 只要求当前 residual 实际读取的局部列，不扩大稀疏契约。
+          // R_z requires only actually read local columns, not a dense contract.
+          const auto seeds = attachCouplingSeeds(execution, equation,
+                                                   column.first);
+          if (seeds != CouplingSeedStatus::Ready) {
+            std::cerr << "stage7c_invalid_execution_group group="
+                      << execution.executionGroupId
+                      << " reason="
+                       << (seeds == CouplingSeedStatus::ResourceFailure
+                               ? "outer_jacobian_seed_resource_failure"
+                              : "missing_cross_group_outer_jacobian_callback")
+                      << " equation=" << equation << " variable=" << column.first
+                      << std::endl;
+            return false;
           }
         }
       } while (advanceEquationIndices(equationIndices,
                                       equationRanges[equation]));
-      if (!accessesLocal) {
-        continue;
-      }
-      ownedOuter.insert(equation);
-      // 中文：R_z 只需当前 outer residual 实际访问的 local blocks。若要求
-      // 每个 local block 都有 callback，会把稀疏 group 变成 dense contract，
-      // 并错误拒绝合法的 mixed helper/IDA ownership。
-      // English: R_z needs callbacks only for local blocks actually accessed
-      // by this outer residual. Requiring every local block would make a sparse
-      // group a dense callback contract and reject valid mixed ownership.
-      for (Variable variable : accessedLocalVariables) {
-        if (!allocateCouplingSeeds(execution, equation, variable)) {
-          std::cerr << "stage7c_invalid_execution_group group="
-                    << execution.executionGroupId
-                    << " reason=missing_cross_group_outer_jacobian_callback"
-                    << " equation=" << equation << " variable=" << variable
-                    << std::endl;
-          return false;
-        }
-      }
     }
-    execution.outerEquations.assign(ownedOuter.begin(), ownedOuter.end());
   }
 
   // 中文：完成所有 owner 与 dependency 验证后才重建 outer flattening offsets；
@@ -2642,6 +2595,15 @@ bool IDAInstance::evaluateConstraintJacobian(
     const std::vector<int64_t> &equationIndices,
     const JacobianColumn &column, realtype time, realtype alpha,
     double &result) {
+  return evaluateConstraintJacobian(execution, equation, equationIndices,
+      column, time, alpha, result, JacobianPurpose::Integration);
+}
+
+bool IDAInstance::evaluateConstraintJacobian(
+    ConstraintComponentExecutionRuntime &execution, Equation equation,
+    const std::vector<int64_t> &equationIndices,
+    const JacobianColumn &column, realtype time, realtype alpha,
+    double &result, JacobianPurpose purpose) {
   if (equation >= jacobianFunctions.size() ||
       column.first >= jacobianFunctions[equation].size()) {
     return false;
@@ -2659,13 +2621,85 @@ bool IDAInstance::evaluateConstraintJacobian(
     ++epochSchurJacobianCalls;
     ++execution.schurScalarJacobianCalls;
   }
+  if (alpha == 0 && execution.reconstruction) {
+    auto &frame = *execution.reconstruction;
+    const auto generation = InstalledRowOperands::source(
+        &frame, frame.trial.generation, InstalledRowOperands::Use::ExternalResponse);
+    if (generation) {
+      const auto r = getEquationFlatIndex(equationIndices,equationRanges[equation]);
+      const auto c = getVariableFlatIndex(variablesDimensions[column.first],column.second);
+      const bool rate = purpose == JacobianPurpose::FixedStatePoint &&
+                        stateVariablesMapping.count(column.first);
+      const int shared = fixedTimeExecution->publication->readPartial(generation,
+          equation,r,column.first,c,rate,result,PublicationAffineExecution::PartialConsumer::LocalResponse);
+      if (shared) return shared > 0;
+    }
+  }
+  if (purpose == JacobianPurpose::FixedStatePoint)
+    return evaluatePointJacobianEntry(equation, column, equationIndices.data(),
+        time, seedsIt->second.data(), seedsIt->second.size(), result) == 0;
   result = descriptor.first(time, equationIndices.data(), column.second.data(),
                             alpha, memoryPoolId, seedsIt->second.data());
   return std::isfinite(result);
 }
 
+void IDAInstance::requestConstraintBasisSwitch(
+    ConstraintComponentExecutionRuntime &execution,realtype time,
+    const char *phase,const ConstraintConditionEstimate &estimate,const char *reason) {
+  if (!execution.hasCoordinateChart) {
+    expectedConstraintFailure = true;
+    std::cerr << "stage6gb_local_algebraic_closure_failed execution_group="
+              << execution.executionGroupId << " time=" << time
+              << " phase=" << phase << " reason=" << reason << std::endl;
+    return;
+  }
+  if (execution.switchScope && execution.hasSwitchCandidate &&
+      !isConstraintBasisSwitchDisabled() && !evaluatingBasisCandidate) {
+    pendingBasisSwitch = PendingBasisSwitch{
+        *execution.switchScope, execution.stateSetId, time,
+        estimate.oneNormCondition, phase};
+    if (isStage6GRuntimeProbeEnabled()) {
+      std::cerr << std::setprecision(17)
+                << "[stage6g-runtime-probe] basis_epoch=" << basisEpoch
+                << " event=switch_requested switch_scope="
+                << (execution.switchScope->kind == ConstraintSwitchScopeKind::ExecutionDomain
+                        ? "execution_domain" : "semantic_component")
+                << " switch_id=" << execution.switchScope->id
+                << " execution_group=" << execution.executionGroupId
+                << " state_set=" << execution.stateSetId
+                << " trial_time=" << time
+                << " condition=" << estimate.oneNormCondition
+                << " phase=" << phase << " reason=" << reason << std::endl;
+    }
+    return;
+  }
+  if (!evaluatingBasisCandidate) {
+    expectedConstraintFailure = true;
+    std::cerr << std::setprecision(17)
+              << "dynamic_state_selection_required execution_group="
+              << execution.executionGroupId << " time=" << time
+              << " rank=" << estimate.rank
+              << " minimum_pivot=" << estimate.minimumPivot
+              << " maximum_pivot=" << estimate.maximumPivot
+              << " condition=" << estimate.oneNormCondition
+              << " phase=" << phase << " reason=" << reason << std::endl;
+  }
+}
+
 int IDAInstance::solveConstraintComponents(realtype time) {
-  return (this->*constraintSolveEntry)(time);
+  try {
+    return (this->*constraintSolveEntry)(time);
+  } catch (...) {
+    // 中文：SUNDIALS 桥已退出且全部 worker 已结束。此处只报告致命失败；
+    // 由外层原 checkpoint／候选事务恢复，不能把异常当作换基数值证据。
+    // SUNDIALS has returned and all workers have joined. Report a fatal
+    // failure here; the enclosing checkpoint/candidate transaction owns
+    // recovery. An exception is not numerical evidence for a basis change.
+    expectedConstraintFailure = true;
+    std::cerr << "stage6gb_local_solve_failed time=" << time
+              << " kind=callback_exception" << std::endl;
+    return -1;
+  }
 }
 
 template <bool Generated>
@@ -2681,6 +2715,31 @@ int IDAInstance::solveConstraintComponentsBody(realtype time) {
     return -1;
   }
   for (const auto &execution : constraintComponentExecutions) {
+    if (execution->reconstruction) {
+      int result=solveC2Reconstruction(*execution,time);
+      if (getStage6GRuntimeProbeMode()==Stage6GRuntimeProbeMode::Trace && result==0) {
+        const auto &frame=*execution->reconstruction;
+        const auto &health=frame.health;
+        std::cerr << std::setprecision(17)
+                  << "[stage6g-runtime-probe] representation="
+                  << (frame.hierarchical()?"structured_reconstruction_v4":"structured_reconstruction_v2") << " group="
+                  << execution->executionGroupId << " time=" << time
+                  << " original_chart_condition=" << health.originalChart.oneNormCondition
+                  << " composed_chart_condition=" << health.composedChart.oneNormCondition
+                  << " conditional_source_starts=" << frame.conditionalStart.attempts
+                  << " feedback_condition=" << health.feedback.oneNormCondition
+                  << " original_sensitivity_available=" << health.originalSensitivityAvailable
+                  << " original_sensitivity=" << health.originalSensitivity.oneNormCondition;
+        if (frame.hierarchical()) {
+          std::cerr << " condition_layers=" << frame.conditionHealth.size();
+          for (uint64_t i=0;i<frame.conditionHealth.size();++i)
+            std::cerr << " layer_" << i << "_condition=" << frame.conditionHealth[i].oneNormCondition;
+        }
+        std::cerr << std::endl;
+      }
+      if (result) return result;
+      continue;
+    }
     std::vector<double> warmStart;
     warmStart.reserve(execution->localScalarColumns.size());
     for (const JacobianColumn &column : execution->localScalarColumns) {
@@ -2690,7 +2749,9 @@ int IDAInstance::solveConstraintComponentsBody(realtype time) {
 
     if (!execution->scalingConfigured) {
       if (!execution->solver->configureInitializationAnchorScaling(time)) {
-        std::cerr << "stage6gb_component_requires_c3 execution_group="
+        std::cerr << (execution->hasCoordinateChart
+                          ? "stage6gb_component_requires_c3 execution_group="
+                          : "stage6gb_local_algebraic_closure_failed execution_group=")
                   << execution->executionGroupId
                   << " reason=initial_scaling_jacobian_unavailable"
                   << " time=" << time << std::endl;
@@ -2705,42 +2766,7 @@ int IDAInstance::solveConstraintComponentsBody(realtype time) {
     auto requestBasisSwitch = [&](const char *phase,
                                   const ConstraintConditionEstimate &estimate,
                                   const char *reason) {
-      if (execution->switchScope &&
-          !isConstraintBasisSwitchDisabled() &&
-          !evaluatingBasisCandidate) {
-        pendingBasisSwitch = PendingBasisSwitch{
-            *execution->switchScope, execution->stateSetId, time,
-            estimate.oneNormCondition, phase};
-        if (isStage6GRuntimeProbeEnabled()) {
-          std::cerr << std::setprecision(17)
-                    << "[stage6g-runtime-probe] basis_epoch=" << basisEpoch
-                    << " event=switch_requested switch_scope="
-                    << (execution->switchScope->kind ==
-                                ConstraintSwitchScopeKind::ExecutionDomain
-                            ? "execution_domain"
-                            : "semantic_component")
-                    << " switch_id=" << execution->switchScope->id
-                    << " execution_group=" << execution->executionGroupId
-                    << " state_set=" << execution->stateSetId
-                    << " trial_time=" << time
-                    << " condition=" << estimate.oneNormCondition
-                    << " phase=" << phase << " reason=" << reason
-                    << std::endl;
-        }
-        return;
-      }
-      if (!evaluatingBasisCandidate) {
-        expectedConstraintFailure = true;
-        std::cerr << std::setprecision(17)
-                  << "dynamic_state_selection_required execution_group="
-                  << execution->executionGroupId << " time=" << time
-                  << " rank=" << estimate.rank
-                  << " minimum_pivot=" << estimate.minimumPivot
-                  << " maximum_pivot=" << estimate.maximumPivot
-                  << " condition=" << estimate.oneNormCondition
-                  << " phase=" << phase << " reason=" << reason
-                  << std::endl;
-      }
+      requestConstraintBasisSwitch(*execution,time,phase,estimate,reason);
     };
 
     // 中文：pre/post/failed-trial 三个时点共享同一缩放证书检查。先 factorize
@@ -2756,7 +2782,7 @@ int IDAInstance::solveConstraintComponentsBody(realtype time) {
       kinsol::SparseNonlinearSystem::ConditionEstimate localSparseEstimate;
       bool boundedHealthy = false;
       if constexpr (Generated) {
-        boundedHealthy = execution->generatedC2Kernel &&
+        boundedHealthy = execution->hasCoordinateChart && execution->generatedC2Kernel &&
           !failedLocalTrial && !evaluatingBasisCandidate &&
           !isStage6GRuntimeProbeEnabled() &&
           (!execution->lastHealthCertificate.responseAvailable ||
@@ -2804,7 +2830,7 @@ int IDAInstance::solveConstraintComponentsBody(realtype time) {
         return false;
       }
       uint64_t conditionSize = execution->conditionRows.size();
-      if (!boundedHealthy && !execution->solver->estimateScaledJacobianCondition(
+      if (execution->hasCoordinateChart && !boundedHealthy && !execution->solver->estimateScaledJacobianCondition(
               execution->conditionRows, execution->conditionColumns,
               sparseEstimate)) {
         std::cerr << "stage6gb_component_requires_c3 execution_group="
@@ -2813,14 +2839,16 @@ int IDAInstance::solveConstraintComponentsBody(realtype time) {
         return false;
       }
       ConstraintConditionEstimate estimate;
-      estimate.rank = sparseEstimate.rank;
-      estimate.minimumPivot = sparseEstimate.minimumPivot;
-      estimate.maximumPivot = sparseEstimate.maximumPivot;
-      estimate.reciprocalCondition = sparseEstimate.reciprocalCondition;
-      estimate.oneNormCondition = sparseEstimate.oneNormCondition;
-      estimate.rankDeficient = sparseEstimate.rankDeficient;
-      estimate.scaled = true;
-      estimate.sparseEstimator = sparseEstimate.sparseEstimator;
+      if (execution->hasCoordinateChart) {
+        estimate.rank = sparseEstimate.rank;
+        estimate.minimumPivot = sparseEstimate.minimumPivot;
+        estimate.maximumPivot = sparseEstimate.maximumPivot;
+        estimate.reciprocalCondition = sparseEstimate.reciprocalCondition;
+        estimate.oneNormCondition = sparseEstimate.oneNormCondition;
+        estimate.rankDeficient = sparseEstimate.rankDeficient;
+        estimate.scaled = true;
+        estimate.sparseEstimator = sparseEstimate.sparseEstimator;
+      }
       std::vector<uint64_t> localIndices(execution->localScalars);
       std::iota(localIndices.begin(), localIndices.end(), 0);
       if (!boundedHealthy && !execution->solver->estimateScaledJacobianCondition(
@@ -2844,13 +2872,16 @@ int IDAInstance::solveConstraintComponentsBody(realtype time) {
 
       execution->lastHealthCertificate.chart = estimate;
       execution->lastHealthCertificate.localClosure = localEstimate;
-      execution->maximumChartCondition = std::max(
-          execution->maximumChartCondition, estimate.oneNormCondition);
+      if (execution->hasCoordinateChart)
+        execution->maximumChartCondition = std::max(
+            execution->maximumChartCondition, estimate.oneNormCondition);
       execution->maximumLocalClosureCondition =
           std::max(execution->maximumLocalClosureCondition,
                    localEstimate.oneNormCondition);
       double maximumCondition =
-          std::max(estimate.oneNormCondition, localEstimate.oneNormCondition);
+          execution->hasCoordinateChart
+              ? std::max(estimate.oneNormCondition, localEstimate.oneNormCondition)
+              : localEstimate.oneNormCondition;
       if (std::isfinite(maximumCondition) &&
           maximumCondition >= execution->maximumCondition) {
         execution->maximumCondition = maximumCondition;
@@ -2861,6 +2892,7 @@ int IDAInstance::solveConstraintComponentsBody(realtype time) {
                   << "[stage6g-runtime-probe] sample=condition_" << phase
                   << " execution_group=" << execution->executionGroupId
                   << " time=" << time << " rank=" << estimate.rank
+                  << " chart_applicable=" << execution->hasCoordinateChart
                   << " size=" << conditionSize
                   << " minimum_pivot=" << estimate.minimumPivot
                   << " maximum_pivot=" << estimate.maximumPivot
@@ -2886,15 +2918,15 @@ int IDAInstance::solveConstraintComponentsBody(realtype time) {
                                                                          : 0)
                   << std::endl;
       }
-      ConstraintBasisHealthAction healthAction = classifyConstraintBasisHealth(
-          execution->lastHealthCertificate, failedLocalTrial);
+      ConstraintBasisHealthAction healthAction = classifyExecutionHealth(
+          execution->lastHealthCertificate, failedLocalTrial, execution->hasCoordinateChart);
       bool proactiveStateSetSwitch =
           healthAction == ConstraintBasisHealthAction::RequestSwitch &&
-          execution->switchScope && !evaluatingBasisCandidate;
+          execution->hasSwitchCandidate && !evaluatingBasisCandidate;
       if (proactiveStateSetSwitch ||
           healthAction == ConstraintBasisHealthAction::Unsafe) {
         const ConstraintConditionEstimate &worstEstimate =
-            localEstimate.oneNormCondition > estimate.oneNormCondition
+            !execution->hasCoordinateChart || localEstimate.oneNormCondition > estimate.oneNormCondition
                 ? localEstimate
                 : estimate;
         requestBasisSwitch(
@@ -3013,31 +3045,440 @@ bool IDAInstance::refreshConstraintComponents(realtype time) {
   return false;
 }
 
-void IDAInstance::saveAcceptedConstraintCheckpoint(realtype time) {
+void IDAInstance::setModelEventsV1(const ModelEventsV1 *description) {
+  if (initialized || !description || !modelEvents.configure(*description)) {
+    modelEventsRegistrationValid = false;
+    std::cerr << "[IDA] invalid event registration: " << modelEvents.error() << std::endl;
+  }
+}
+
+bool IDAInstance::modelEventTruthV1(uint64_t family, uint64_t coordinate,
+                                   bool initialValue) {
+  // 中文：初始方程先于关系缓冲区封存求值，只有这一阶段直接读取源谓词。
+  // Initial equation evaluation precedes sealing the relation buffers. Only
+  // that lifecycle phase evaluates the source predicate directly.
+  CallbackFrames::checkEventOwner(this);
+  if (!modelEvents.isInitialized())
+    return initialValue;
+  bool result = false;
+  if (!modelEvents.truth(family, coordinate, result)) {
+    if (auto *guard = isolated::Call::current) guard->decline();
+    std::cerr << "[IDA] invalid ModelEventsV1 relation coordinate" << std::endl;
+    modelEventsFailed = true;
+    std::exit(EXIT_FAILURE);
+  }
+  return result;
+}
+
+bool IDAInstance::setModelEventRoots() {
+  if (!modelEvents.isConfigured() || !modelEvents.size() || !idaMemory)
+    return true;
+  if (IDARootInit(idaMemory, static_cast<int>(modelEvents.size()), modelEventRoots) != IDA_SUCCESS)
+    return false;
+  auto directions = modelEvents.directions();
+  return IDASetRootDirection(idaMemory, directions.data()) == IDA_SUCCESS;
+}
+
+int IDAInstance::modelEventRoots(realtype time, N_Vector variables,
+    N_Vector derivatives, realtype *roots, void *data) {
+  auto &instance = *static_cast<IDAInstance *>(data);
+  try {
+    instance.copyVariablesIntoMARCO(variables, derivatives);
+    if (!instance.refreshConstraintComponents(time) || !instance.modelEvents.update(time) ||
+        !instance.modelEvents.roots(time, roots))
+      return -1;
+  } catch (...) {
+    return -1;
+  }
+  return 0;
+}
+
+bool IDAInstance::solveAlgebraicAt(realtype time) {
+  if (!getAlgebraicExecution())
+    return false;
+  // 中文：固定时刻试探属于原检查点事务，失败恢复模型数组、时间和关系，
+  // 不发布最后一次Newton试探值，也不通过积分首步或重试次数掩盖失败。
+  // The fixed-time trial belongs to the existing checkpoint transaction.
+  // Failure restores arrays, time and relations instead of publishing Newton
+  // scratch values or hiding failure behind integration-step retries.
+  bool success = modelEvents.restoreTime(time);
+  if (success) {
+    copyVariablesFromMARCO(variablesVector, derivativesVector);
+    N_VConst(0, derivativesVector);
+    success = getAlgebraicExecution()->solve(time, variablesVector);
+  }
+  if (!success) {
+    bool restored = restoreAcceptedConstraintCheckpoint();
+    modelEventsFailed = !restored;
+    std::cerr << "[algebraic-execution] solve failed time=" << std::setprecision(17)
+              << time << " restored=" << restored
+              << " detail=" << getAlgebraicExecution()->error() << std::endl;
+    return false;
+  }
+  copyVariablesIntoMARCO(variablesVector, derivativesVector);
+  return true;
+}
+
+bool IDAInstance::makeModelEventConsistent(realtype time) {
+  const auto *side=fixedTimeExecution ? fixedTimeExecution->eventExterior : nullptr;
+  // 中文：已绑定的初猜包含本轮模型更新，不能重复应用。
+  // A bound initial guess has already run this iteration's model update.
+  if (!(side && side->preparePointStart) && !modelEvents.update(time))
+    return false;
+  if (getAlgebraicExecution())
+    return solveAlgebraicAt(time) && modelEvents.update(time);
+  if (!getNumOfScalarEquations())
+    return refreshConstraintComponents(time) && modelEvents.update(time);
+  // 中文：一致化目标仅定义初值缩放时间尺度，即使在终点事件也要保留原配置。
+  // IDACalcIC's target is an IC scaling horizon, not the next output/event.
+  // Keep the configured initial horizon at a terminal event as well.
+  realtype horizon = time + (endTime - startTime) / getOptions().timeScalingFactorInit;
+  if (!(horizon > time))
+    horizon = std::nextafter(time, std::numeric_limits<realtype>::infinity());
+  if (IDACalcIC(idaMemory, IDA_YA_YDP_INIT, horizon) != IDA_SUCCESS ||
+      IDAGetConsistentIC(idaMemory, variablesVector, derivativesVector) != IDA_SUCCESS)
+    return false;
+  copyVariablesIntoMARCO(variablesVector, derivativesVector);
+  return refreshConstraintComponents(time) && validateTransportedSourceRows(time) &&
+         modelEvents.update(time);
+}
+
+bool IDAInstance::installAlgebraicPredictor(realtype time) {
+  // 中文：本适配不改变角色／状态维数；零状态、C2、未知时间根和旧无完整
+  // 快照程序保持原执行路线。已知时间边界独立于输出网格。
+  // Roles and state dimension stay intact. Zero-state, C2, unknown-time
+  // roots and legacy incomplete snapshots retain their existing backends.
+  if (getAlgebraicExecution() || stateVariablesMapping.empty() ||
+      !constraintComponents.empty() || !modelEvents.hasCompleteCheckpoint() ||
+      !modelEvents.hasOnlyKnownTimeRoots() || !(endTime > time))
+    return true;
+  bool hasAlgebraic = false;
+  for (Variable variable = 0; variable < getNumOfArrayVariables(); ++variable)
+    hasAlgebraic |= getVariableKind(variable) == VariableKind::ALGEBRAIC;
+  if (!hasAlgebraic) return true;
+  if (preparingInitialAlgebraicPredictor) return false;
+  std::vector<uint8_t> snapshot;
+  if (!modelEvents.save(snapshot)) return false;
+  const auto relations = modelEvents.state();
+  bool success = true;
+  bool prepared = false;
+  N_Vector predicted = N_VClone(derivativesVector);
+  if (!predicted) return false;
+  struct Scope {
+    bool &active;
+    N_Vector scratch;
+    Scope(bool &active, N_Vector scratch) : active(active), scratch(scratch) { active = true; }
+    ~Scope() { active = false; N_VDestroy(scratch); }
+  } scope(preparingInitialAlgebraicPredictor, predicted);
+  try {
+    std::vector<uint8_t> states(scalarVariablesNumber);
+    for (uint64_t i = 0; i < scalarVariablesNumber; ++i) {
+      double role = NV_Ith_S(idVector, i);
+      if (role != 0 && role != 1) { success = false; break; }
+      states[i] = uint8_t(role);
+    }
+    if (success) {
+      auto result = InitialAlgebraicPredictor::prepare(
+          time, std::min(endTime, modelEvents.nextTime(time, endTime)),
+          nonZeroValuesNumber, states,
+          variablesVector, derivativesVector, predicted,
+          [&](double trialTime, N_Vector values, N_Vector derivatives, N_Vector output) {
+            if (!modelEvents.restoreTime(trialTime)) return -1;
+            return residualFunction(trialTime, values, derivatives, output, this);
+          },
+          [&](double trialTime, double alpha, N_Vector values,
+              N_Vector derivatives, N_Vector residuals, SUNMatrix output) {
+            if (!modelEvents.restoreTime(trialTime)) return -1;
+            return jacobianMatrix(trialTime, alpha, values, derivatives, residuals,
+                                  output, this, nullptr, nullptr, nullptr);
+          });
+      success = result.status != InitialAlgebraicPredictor::Status::Failure;
+      prepared = result.status == InitialAlgebraicPredictor::Status::Prepared;
+      if (!success || simulation::getOptions().profiling)
+        std::cerr << "[ida-algebraic-predictor] time=" << std::setprecision(17)
+                  << time << " prepared=" << prepared
+                  << " detail=" << result.detail << std::endl;
+    }
+  } catch (...) {
+    success = false;
+  }
+  // 中文：所有试探先恢复原数组／时间／关系，再发布预测；不得用预测试探
+  // 覆盖物理事件入口或accepted checkpoint。恢复失败显式fail-stop。
+  // Restore trial arrays/time/relations before publishing a predictor. Never
+  // overwrite physical event entry or accepted checkpoints with trial values.
+  if (!modelEvents.restore(snapshot) || !modelEvents.restoreTime(time) ||
+      !modelEvents.publish(relations)) {
+    modelEventsFailed = true;
+    std::cerr << "[IDA] algebraic predictor rollback failed: " << modelEvents.error() << std::endl;
+    return false;
+  }
+  if (!success) return false;
+  if (!prepared) return true;
+  N_VScale(1, predicted, derivativesVector);
+  // 中文：CalcIC只一致化y及状态导数，不能把事后补齐的代数切向写入IDA内部
+  // 历史。使用公开ReInit安装该IVP的初猜；事件调用仅在固定点稳定后由原
+  // 协调器发起，且保留同一恢复策略，不创建第二套事件／重启循环。
+  // English: CalcIC cannot install a subsequently prepared algebraic tangent
+  // into IDA history. ReInit supplies that IVP predictor through the public
+  // API. Event installation occurs only at the existing coordinator's stable
+  // commit boundary and preserves its recovery policy.
+  if (simulation::getOptions().profiling) {
+    std::cerr << "[ida-statistics] phase=before_predictor_install time="
+              << std::setprecision(17) << time << std::endl;
+    printStatistics();
+  }
+  if (fixedTimeExecution) fixedTimeExecution->dense.reset();
+  if (IDAReInit(idaMemory, time, variablesVector, derivativesVector) != IDA_SUCCESS ||
+      !setModelEventRoots())
+    return false;
+  if (restartRecovery.active &&
+      (IDASetInitStep(idaMemory, restartRecovery.initialStep) != IDA_SUCCESS ||
+       IDASetMaxStep(idaMemory, restartRecovery.currentStepLimit) != IDA_SUCCESS ||
+       IDASetMaxOrd(idaMemory, restartRecovery.currentMaximumOrder) != IDA_SUCCESS))
+    return false;
+  return true;
+}
+
+bool IDAInstance::captureModelEventEntry(realtype time) {
+  // 中文：根搜索的末次试探可能偏离返回根；保存事件入口前须在实际时刻恢复旧配置，定时事件同理。
+  // Root search may leave callback arrays at its last trial rather than at the
+  // returned root. Reconstruct the old configuration at the exact physical
+  // entry before saving any event/candidate state. This also applies to the
+  // known-time queue without an outer integrator.
+  if (!modelEvents.restoreTime(time) ||
+      (getAlgebraicExecution() && !solveAlgebraicAt(time)) ||
+      !refreshConstraintComponents(time) ||
+      !modelEvents.update(time) || !saveAcceptedConstraintCheckpoint(time)) {
+    const bool restored = restoreAcceptedConstraintCheckpoint();
+    modelEventsFailed = !restored;
+    std::cerr << "[IDA] physical event entry could not be formed restored="
+              << restored << " time=" << time << std::endl;
+    return false;
+  }
+  currentTime = time;
+  return true;
+}
+
+bool IDAInstance::performModelEvents(realtype time, const std::vector<int> &crossings) {
+  if (fixedTimeExecution && fixedTimeExecution->point) fixedTimeExecution->point->certificate.reset();
+  if (!modelEvents.isConfigured())
+    return true;
+  struct EventConsistencyScope {
+    bool &active;
+    bool previous;
+    explicit EventConsistencyScope(bool &active) : active(active), previous(active) {
+      active = true;
+    }
+    ~EventConsistencyScope() { active = previous; }
+  } consistencyScope(modelEventConsistencyActive);
+  if (!acceptedConstraintCheckpoint.valid)
+    return false;
+  const auto checkpoint = acceptedConstraintCheckpoint;
+  struct PhysicalEntryScope {
+    const AcceptedConstraintCheckpoint *&slot;
+    const AcceptedConstraintCheckpoint *previous;
+    PhysicalEntryScope(const AcceptedConstraintCheckpoint *&slot,
+                       const AcceptedConstraintCheckpoint &entry)
+        : slot(slot), previous(slot) { slot = &entry; }
+    ~PhysicalEntryScope() { slot = previous; }
+  } physicalEntryScope(physicalEventEntry, checkpoint);
+  const auto configurations = activeConstraintStateSets;
+  const auto coordinator = discontinuityCoordinator;
+  const uint64_t previousEpoch = basisEpoch;
+  auto rollback = [&]() {
+    activeConstraintStateSets = configurations;
+    bool restored = prepareConstraintComponentExecutions();
+    acceptedConstraintCheckpoint = checkpoint;
+    restored = restoreAcceptedConstraintCheckpoint() && restored;
+    basisEpoch = previousEpoch;
+    discontinuityCoordinator = coordinator;
+    if (restored && getNumOfScalarEquations())
+      restored = rebuildIDAAfterBasisSwitch(checkpoint.time);
+    expectedConstraintFailure = true;
+    modelEventsFailed = !restored;
+    std::cerr << "[IDA] model event transaction failed time=" << std::setprecision(17)
+              << time << " restored=" << restored << " detail=" << modelEvents.error() << std::endl;
+    return false;
+  };
+  discontinuityCoordinator.beginPhysicalTime(time, getConstraintConfigurationSignature());
+  const bool trace = std::getenv("MARCO_MODEL_EVENTS_TRACE") != nullptr;
+  const auto startingIndex = discontinuityCoordinator.getSuperdenseIndex();
+  std::vector<double> beforeStates, beforeDerivatives;
+  if (trace && scalarVariablesNumber)
+    for (uint64_t i = 0; i < scalarVariablesNumber; ++i)
+      if (N_VGetArrayPointer(idVector)[i] == 1) {
+        beforeStates.push_back(N_VGetArrayPointer(variablesVector)[i]);
+        beforeDerivatives.push_back(N_VGetArrayPointer(derivativesVector)[i]);
+      }
+  bool needsConsistency = false;
+  std::vector<int> directions = crossings;
+  while (true) {
+    ModelEventsRegistryV1::State proposed;
+    if (!modelEvents.propose(time, directions, proposed))
+      return rollback();
+    directions.clear();
+    bool changed = proposed != modelEvents.state();
+    if (!changed && !needsConsistency) {
+      // 中文：所有关系／basis私有试探已经稳定，才为新IVP安装一次预测。
+      // 此时仍持有不可变物理入口；准备或安装失败走原事务整体恢复。
+      // English: Install once after all relation/basis trials stabilize, while
+      // the immutable physical entry still owns whole-transaction rollback.
+      if (discontinuityCoordinator.getSuperdenseIndex() != startingIndex &&
+          !installAlgebraicPredictor(time))
+        return rollback();
+      if (trace && discontinuityCoordinator.getSuperdenseIndex() != startingIndex) {
+        auto print = [&](const char *name, const std::vector<double> &values) {
+          std::cerr << " " << name << "=[";
+          for (size_t i = 0; i < values.size(); ++i) {
+            if (i) std::cerr << ",";
+            std::cerr << std::setprecision(17) << values[i];
+          }
+          std::cerr << "]";
+        };
+        std::vector<double> afterStates, afterDerivatives;
+        if (scalarVariablesNumber)
+          for (uint64_t i = 0; i < scalarVariablesNumber; ++i)
+            if (N_VGetArrayPointer(idVector)[i] == 1) {
+              afterStates.push_back(N_VGetArrayPointer(variablesVector)[i]);
+              afterDerivatives.push_back(N_VGetArrayPointer(derivativesVector)[i]);
+            }
+        std::cerr << "[model-events-v1-stable] time=" << std::setprecision(17) << time
+                  << " superdense=" << discontinuityCoordinator.getSuperdenseIndex();
+        print("states_before", beforeStates);
+        print("states_after", afterStates);
+        print("derivatives_before", beforeDerivatives);
+        print("derivatives_after", afterDerivatives);
+        std::cerr << std::endl;
+      }
+      return saveAcceptedConstraintCheckpoint(time);
+    }
+    if (changed && !modelEvents.publish(proposed))
+      return rollback();
+    const auto before = discontinuityCoordinator.getCurrentConfiguration();
+    const auto proposedConfiguration = getConstraintConfigurationSignature();
+    if (changed && discontinuityCoordinator.wouldRepeatConfiguration(proposedConfiguration))
+      return rollback();
+    // This is an iteration recovery point, not the physical continuity anchor.
+    // A nested activation/basis request must project states from the immutable
+    // entry above even after several successful private iterations.
+    // 中文：此处只更新私有迭代恢复点；任何候选都不能把中间解当物理入口。
+    if (!saveAcceptedConstraintCheckpoint(time))
+      return rollback();
+    const auto iterationBasis=basisEpoch;
+    if (pendingBasisSwitch && !performPendingBasisSwitch())
+      return rollback();
+    bool hasPrivateCompletion = false;
+    bool preparePointStart = false;
+    if (continuousEventSideEntered && fixedTimeExecution && fixedTimeExecution->publication &&
+        !evaluatingBasisCandidate && !pendingBasisSwitch) {
+      if (!chargeRequiredPreparation(constraintComponentExecutions.size())) return rollback();
+      bool complete=!constraintComponentExecutions.empty();
+      for(const auto &group:constraintComponentExecutions) {
+        const auto *source=group->reconstruction ? group->reconstruction->fixedExterior.source : nullptr;
+        if(source && source!=fixedTimeExecution->publication.get()) return rollback();
+        hasPrivateCompletion |= source!=nullptr;
+        complete &= source!=nullptr;
+      }
+      preparePointStart=complete && iterationBasis==basisEpoch && fixedTimeExecution->point &&
+          fixedTimeExecution->pointEpoch==basisEpoch;
+    }
+    bool restartFailed=false;
+    auto consistent = [&]() {
+      if(preparePointStart) {
+        // 中文：先对齐原入口固定值，再更新模型，供唯一一次重启读取完整私有初猜。
+        // Match the native entry's fixed values before the model update.
+        // The single existing restart then reads the completed private guess.
+        copyVariablesFromMARCO(variablesVector,derivativesVector);
+        if(!modelEvents.update(time) ||
+           !prepareFixedStatePoint(time,FixedPointPurpose::EventInitialGuess)) return false;
+        if(trace) std::cerr<<"[model-events-v1-initial-guess] time="<<time
+            <<" epoch="<<basisEpoch<<" iteration="<<fixedTimeExecution->eventExteriorGeneration<<'\n';
+      }
+      if(getNumOfScalarEquations() && !rebuildIDAAfterBasisSwitch(time)) {
+        restartFailed=true;
+        return false;
+      }
+      return makeModelEventConsistent(time);
+    };
+    const bool completed = hasPrivateCompletion ?
+        fixedTimeExecution->atEventExterior(proposed,time,basisEpoch,consistent,preparePointStart) : consistent();
+    if (!completed) {
+      if(restartFailed) return rollback();
+      if (pendingBasisSwitch && performPendingBasisSwitch()) {
+        needsConsistency = true;
+        continue;
+      }
+      return rollback();
+    }
+    needsConsistency = false;
+    const auto complete = getConstraintConfigurationSignature();
+    if (complete != discontinuityCoordinator.getCurrentConfiguration()) {
+      SolverDiscontinuityTransaction transaction{
+          SolverDiscontinuityKind::ModelEvent, 0,
+          discontinuityCoordinator.getSuperdenseIndex(),
+          discontinuityCoordinator.getSuperdenseIndex() + 1,
+          "typed model relation fixed point"};
+      if (discontinuityCoordinator.commit(transaction, complete) !=
+          SolverDiscontinuityCoordinator::CommitResult::Committed)
+        return rollback();
+    }
+    if (std::getenv("MARCO_MODEL_EVENTS_TRACE"))
+      std::cerr << "[model-events-v1] time=" << std::setprecision(17) << time
+                << " superdense=" << discontinuityCoordinator.getSuperdenseIndex()
+                << " before=" << before << " after=" << complete << std::endl;
+  }
+}
+
+bool IDAInstance::saveAcceptedConstraintCheckpoint(realtype time) {
   // 中文：checkpoint 同时保存 outer y/y'、原模型数组和 local warm start，保证
   // trial failure 后可恢复完整求解器可见状态。
   // English: A checkpoint stores outer y/y', original model arrays, and local
   // warm starts so a failed trial can restore the complete solver-visible state.
-  if ((constraintStateSets.empty() && constraintExecutionEpochs.empty()) ||
-      !variablesVector || !derivativesVector) {
-    return;
+  if (constraintStateSets.empty() && constraintExecutionEpochs.empty() &&
+      !modelEvents.isConfigured()) {
+    return true;
   }
-  acceptedConstraintCheckpoint.valid = true;
-  acceptedConstraintCheckpoint.time = time;
-  acceptedConstraintCheckpoint.variables.assign(
-      N_VGetArrayPointer(variablesVector),
-      N_VGetArrayPointer(variablesVector) + scalarVariablesNumber);
-  acceptedConstraintCheckpoint.derivatives.assign(
-      N_VGetArrayPointer(derivativesVector),
-      N_VGetArrayPointer(derivativesVector) + scalarVariablesNumber);
-  acceptedConstraintCheckpoint.modelVariables.clear();
-  acceptedConstraintCheckpoint.modelVariables.resize(
-      getNumOfArrayVariables());
+  if (!captureConstraintCheckpoint(time, acceptedConstraintCheckpoint)) return false;
+  releaseAcceptedPreparation();
+  return true;
+}
+
+bool IDAInstance::captureConstraintCheckpoint(realtype time,
+    AcceptedConstraintCheckpoint &checkpoint) {
+  if (scalarVariablesNumber && (!variablesVector || !derivativesVector))
+    return false;
+  AcceptedConstraintCheckpoint next;
+  next.valid = true;
+  next.time = time;
+  if (scalarVariablesNumber) {
+    next.variables.assign(N_VGetArrayPointer(variablesVector),
+        N_VGetArrayPointer(variablesVector) + scalarVariablesNumber);
+    next.derivatives.assign(N_VGetArrayPointer(derivativesVector),
+        N_VGetArrayPointer(derivativesVector) + scalarVariablesNumber);
+  }
+  if (modelEvents.isConfigured()) {
+    next.relations = modelEvents.state();
+    if (!modelEvents.save(next.eventModelState)) {
+      std::cerr << "[IDA] " << modelEvents.error() << std::endl;
+      modelEventsFailed = true;
+      return false;
+    }
+  }
+  next.modelVariables.resize(getNumOfArrayVariables());
   for (Variable variable = 0; variable < getNumOfArrayVariables(); ++variable) {
+    uint64_t declaredSize = 1;
+    for (uint64_t dimension : variablesDimensions[variable])
+      if (!PreparationAccounting::multiply(declaredSize, dimension, declaredSize))
+        return false;
+    if (declaredSize > std::numeric_limits<size_t>::max() / sizeof(realtype))
+      return false;
+    next.modelVariables[variable].reserve(declaredSize);
+    if (!declaredSize)
+      continue;
     std::vector<uint64_t> indices;
     getVariableBeginIndices(variable, indices);
     do {
-      acceptedConstraintCheckpoint.modelVariables[variable].push_back(
+      next.modelVariables[variable].push_back(
           algebraicAndStateVariablesGetters[variable](indices.data()));
     } while (advanceVariableIndices(indices, variablesDimensions[variable]));
   }
@@ -3045,44 +3486,129 @@ void IDAInstance::saveAcceptedConstraintCheckpoint(realtype time) {
   int order = 1;
   if (idaMemory != nullptr &&
       IDAGetCurrentStep(idaMemory, &stepSize) == IDA_SUCCESS) {
-    acceptedConstraintCheckpoint.stepSize = stepSize;
+    next.stepSize = stepSize;
   }
   if (idaMemory != nullptr &&
       IDAGetCurrentOrder(idaMemory, &order) == IDA_SUCCESS) {
-    acceptedConstraintCheckpoint.order = order;
+    next.order = order;
   }
+  checkpoint = std::move(next);
+  return true;
+}
+
+bool IDAInstance::projectPhysicalEventCoordinates(ConstraintSwitchScope scope,
+                                                  uint64_t stateSet) {
+  if (!physicalEventEntry)
+    return true;
+  if (!physicalEventEntry->valid ||
+      physicalEventEntry->time != acceptedConstraintCheckpoint.time ||
+      physicalEventEntry->modelVariables.size() != getNumOfArrayVariables())
+    return false;
+  std::set<Variable> coordinates;
+  if (scope.kind == ConstraintSwitchScopeKind::ExecutionDomain) {
+    for (const auto &descriptor : constraintExecutionEpochVariables)
+      if (descriptor.domainId == scope.id && descriptor.epochId == stateSet &&
+          descriptor.owner == "outer" &&
+          stateVariablesMapping.count(descriptor.variable))
+        coordinates.insert(descriptor.variable);
+  } else {
+    for (const auto &descriptor : constraintStateSetVariables)
+      if (descriptor.componentId == scope.id && descriptor.stateSetId == stateSet &&
+          descriptor.owner == "outer" &&
+          stateVariablesMapping.count(descriptor.variable))
+        coordinates.insert(descriptor.variable);
+  }
+  // Only physical state coordinates are anchored. Algebraic values and state
+  // derivatives may legitimately change when the event equations change.
+  // 中文：按注册变量身份投影新状态坐标；代数变量和导数不被整体冻结。
+  for (Variable variable : coordinates) {
+    std::vector<uint64_t> indices;
+    getVariableBeginIndices(variable, indices);
+    const auto &values = physicalEventEntry->modelVariables[variable];
+    size_t scalar = 0;
+    do {
+      if (scalar >= values.size() || !std::isfinite(values[scalar]))
+        return false;
+      algebraicAndStateVariablesSetters[variable](values[scalar++], indices.data());
+    } while (advanceVariableIndices(indices, variablesDimensions[variable]));
+    if (scalar != values.size())
+      return false;
+  }
+  if (scalarVariablesNumber)
+    copyVariablesFromMARCO(variablesVector, derivativesVector);
+  return true;
 }
 
 bool IDAInstance::restoreAcceptedConstraintCheckpoint() {
-  if (!acceptedConstraintCheckpoint.valid ||
-      acceptedConstraintCheckpoint.variables.size() != scalarVariablesNumber ||
-      acceptedConstraintCheckpoint.derivatives.size() !=
+  return restoreConstraintCheckpoint(acceptedConstraintCheckpoint);
+}
+
+bool IDAInstance::restoreConstraintCheckpoint(const AcceptedConstraintCheckpoint &checkpoint) {
+  if (fixedTimeExecution && fixedTimeExecution->point) fixedTimeExecution->point->certificate.reset();
+  if (fixedTimeExecution) fixedTimeExecution->dense.reset();
+  return loadConstraintValues(checkpoint);
+}
+
+// 中文：观测结束后恢复物理值，但保留步端求解器和事件凭据。
+// Returning from an observation restores the same values as rollback,
+// without discarding the endpoint's live solver and event certificates.
+bool IDAInstance::loadConstraintValues(const AcceptedConstraintCheckpoint &checkpoint) {
+  if (!checkpoint.valid ||
+      checkpoint.variables.size() != scalarVariablesNumber ||
+      checkpoint.derivatives.size() !=
           scalarVariablesNumber ||
-      acceptedConstraintCheckpoint.modelVariables.size() !=
+      checkpoint.modelVariables.size() !=
           getNumOfArrayVariables()) {
     return false;
   }
-  std::copy(acceptedConstraintCheckpoint.variables.begin(),
-            acceptedConstraintCheckpoint.variables.end(),
-            N_VGetArrayPointer(variablesVector));
-  std::copy(acceptedConstraintCheckpoint.derivatives.begin(),
-            acceptedConstraintCheckpoint.derivatives.end(),
-            N_VGetArrayPointer(derivativesVector));
   for (Variable variable = 0; variable < getNumOfArrayVariables(); ++variable) {
+    // 中文：检查点须包含私有存储和热启动值；活动外层长度为零不能说明局部变量没有物理存储。
+    // A checkpoint includes physical model arrays and local warm starts.
+    // getVariableFlatSize describes the active OUTER vector and returns zero
+    // for local owners; it is not the cardinality of their declared storage.
+    size_t declaredSize = 1;
+    for (uint64_t dimension : variablesDimensions[variable]) {
+      if (dimension && declaredSize > std::numeric_limits<size_t>::max() / dimension)
+        return false;
+      declaredSize *= dimension;
+    }
+    if (checkpoint.modelVariables[variable].size() != declaredSize)
+      return false;
+  }
+  if (modelEvents.isConfigured() &&
+      (!modelEvents.publish(checkpoint.relations) ||
+       !modelEvents.restore(checkpoint.eventModelState))) {
+    modelEventsFailed = true;
+    std::cerr << "[IDA] event checkpoint restore failed: " << modelEvents.error() << std::endl;
+    return false;
+  }
+  if (modelEvents.isConfigured() && !modelEvents.restoreTime(checkpoint.time))
+    return false;
+  if (scalarVariablesNumber) {
+  std::copy(checkpoint.variables.begin(),
+            checkpoint.variables.end(),
+            N_VGetArrayPointer(variablesVector));
+  std::copy(checkpoint.derivatives.begin(),
+            checkpoint.derivatives.end(),
+            N_VGetArrayPointer(derivativesVector));
+  }
+  for (Variable variable = 0; variable < getNumOfArrayVariables(); ++variable) {
+    if (checkpoint.modelVariables[variable].empty())
+      continue;
     std::vector<uint64_t> indices;
     getVariableBeginIndices(variable, indices);
     uint64_t scalar = 0;
     do {
       if (scalar >=
-          acceptedConstraintCheckpoint.modelVariables[variable].size()) {
+          checkpoint.modelVariables[variable].size()) {
         return false;
       }
       algebraicAndStateVariablesSetters[variable](
-          acceptedConstraintCheckpoint.modelVariables[variable][scalar++],
+          checkpoint.modelVariables[variable][scalar++],
           indices.data());
     } while (advanceVariableIndices(indices, variablesDimensions[variable]));
   }
-  currentTime = acceptedConstraintCheckpoint.time;
+  currentTime = checkpoint.time;
   return true;
 }
 
@@ -3184,6 +3710,12 @@ bool IDAInstance::rollbackConstraintStateSetSwitch(
       executionRestored && checkpointRestored &&
       verifyAcceptedConstraintCheckpointRestored(
           scope, previousStateSet, maximumDifference);
+  // 中文：试探可能为候选基重建 IDA；下一候选开始前须连同模型一起恢复求解器。
+  // Event trials may have rebuilt IDA to calculate consistent derivatives for
+  // a candidate chart. Restore that same solver state together with its model
+  // checkpoint before another candidate is evaluated.
+  if (rollbackCertified && modelEventConsistencyActive && getNumOfScalarEquations())
+    rollbackCertified = rebuildIDAAfterBasisSwitch(acceptedConstraintCheckpoint.time);
   if (!rollbackCertified) {
     expectedConstraintFailure = true;
     std::cerr << "stage6gd_switch_rollback_failed switch_scope="
@@ -3210,10 +3742,16 @@ std::string IDAInstance::getConstraintConfigurationSignature() const {
     first = false;
     stream << componentId << "=" << stateSetId;
   }
+  if (modelEvents.isConfigured())
+    stream << "|events=" << modelEvents.signature();
   return stream.str();
 }
 
 bool IDAInstance::rebuildIDAAfterBasisSwitch(realtype time) {
+  // 中文：零状态固定布局只需在相同事件事务中重新求解，无积分历史可重启。
+  // A fixed-layout zero-state solve has no integration history to restart.
+  if (getAlgebraicExecution())
+    return true;
   // 中文：状态基切换后依据新 outer layout 重建 ID vector、稀疏矩阵和线性求解器，
   // 再通过公开 IDAReInit 从 accepted time 以一阶历史重启。
   // English: After a basis switch, rebuild the ID vector, sparse matrix, and
@@ -3270,9 +3808,22 @@ bool IDAInstance::rebuildIDAAfterBasisSwitch(realtype time) {
   }
 
   copyVariablesFromMARCO(variablesVector, derivativesVector);
-  threadEquationsChunks.clear();
+  // A restart with mutable roles may remap a column or a local row.
+  // A fixed-role physical event changes values, not the registered CSR.
+  // 动态布局重建时撤销旧着色。固定布局事件保留行列身份，不保留值。
+  // An execution-domain switch consumes its pending request before restart.
+  // Its committed row partition can change even without a state-set registry.
+  // 执行域切换在重启前已消费请求，提交后的外层行和种子仍须重建。
+  const bool remap = evaluatingBasisCandidate || pendingBasisSwitch ||
+                     !constraintStateSets.empty() || !constraintExecutionEpochs.empty();
+  if (remap) {
+    for (auto &plan : batchJacobianFunctions)
+      plan.enabled = false;
+    batchPreparedAcrossFamilies = false;
+  }
   rebuildJacobianMatrixStorage();
-  computeThreadChunks();
+  if ((remap || directFamilies.empty()) && !prepareDirectFamilies())
+    return false;
 
   if (linearSolver) {
     SUNLinSolFree(linearSolver);
@@ -3282,6 +3833,7 @@ bool IDAInstance::rebuildIDAAfterBasisSwitch(realtype time) {
     SUNMatDestroy(sparseMatrix);
     sparseMatrix = nullptr;
   }
+  if (fixedTimeExecution) fixedTimeExecution->dense.reset();
   if (IDAReInit(idaMemory, time, variablesVector, derivativesVector) !=
       IDA_SUCCESS) {
     std::cerr << "stage6gc_ida_reinit_failed time=" << time << std::endl;
@@ -3296,28 +3848,14 @@ bool IDAInstance::rebuildIDAAfterBasisSwitch(realtype time) {
   epochPreparedPrimalValues = 0;
   epochSchurJacobianCalls = epochCandidateResidualCalls = epochProbeResidualCalls = 0;
 
-#if SUNDIALS_VERSION_MAJOR >= 6
-  sparseMatrix = SUNSparseMatrix(
-      static_cast<sunindextype>(scalarEquationsNumber),
-      static_cast<sunindextype>(scalarEquationsNumber),
-      static_cast<sunindextype>(nonZeroValuesNumber), CSR_MAT, ctx);
-  linearSolver = SUNLinSol_KLU(variablesVector, sparseMatrix, ctx);
-#else
-  sparseMatrix = SUNSparseMatrix(
-      static_cast<sunindextype>(scalarEquationsNumber),
-      static_cast<sunindextype>(scalarEquationsNumber),
-      static_cast<sunindextype>(nonZeroValuesNumber), CSR_MAT);
-  linearSolver = SUNLinSol_KLU(variablesVector, sparseMatrix);
-#endif
-  if (!checkAllocation(static_cast<void *>(sparseMatrix), "SUNSparseMatrix") ||
-      !checkAllocation(static_cast<void *>(linearSolver), "SUNLinSol_KLU")) {
+  if (!createIntegrationLinearSolver()) {
     return false;
   }
   if (IDASetErrHandlerFn(idaMemory, IDAInstance::idaErrorHandler, this) !=
       IDA_SUCCESS) {
     return false;
   }
-  if (!idaSVTolerances() || !idaSetLinearSolver() || !idaSetUserData() ||
+  if (!idaSVTolerances() || !idaSetUserData() || !idaSetLinearSolver() ||
       !idaSetMaxNumSteps() || !idaSetInitialStepSize() ||
       !idaSetMinStepSize() || !idaSetMaxStepSize() ||
       !idaSetMaxErrTestFails() || !idaSetSuppressAlg() || !idaSetId() ||
@@ -3325,6 +3863,8 @@ bool IDAInstance::rebuildIDAAfterBasisSwitch(realtype time) {
       !idaSetMaxConvFails() || !idaSetNonlinConvCoef()) {
     return false;
   }
+  if (!setModelEventRoots())
+    return false;
   restartRecovery = createIDARestartRecoveryState(
       acceptedConstraintCheckpoint.stepSize, timeStep,
       getOptions().initialStepSize, getOptions().minStepSize,
@@ -3452,6 +3992,23 @@ bool IDAInstance::performPendingBasisSwitch() {
     return false;
   }
 
+  auto solveCandidate = [&]() {
+    const bool previous = evaluatingBasisCandidate;
+    evaluatingBasisCandidate = true;
+    int result = solveConstraintComponents(acceptedConstraintCheckpoint.time);
+    // 中文：事件中状态连续而导数可变；先在候选布局重算导数，再过原残差、条件数和连续性门。
+    // A model event may change physical derivatives at a continuous state.
+    // Compute them in the already certified candidate layout BEFORE applying
+    // the unchanged full residual/condition/continuity gates. Ordinary basis
+    // requests retain their original route and candidate priority.
+    if (!result && modelEventConsistencyActive && getNumOfScalarEquations() &&
+        (!rebuildIDAAfterBasisSwitch(acceptedConstraintCheckpoint.time) ||
+         !makeModelEventConsistent(acceptedConstraintCheckpoint.time)))
+      result = -1;
+    evaluatingBasisCandidate = previous;
+    return result;
+  };
+
   // 中文：候选必须重新评估完整 provenance residual roles；只看 local Newton
   // 成功或 condition 不足以证明新状态基满足原 DAE。
   // English: A candidate must re-evaluate every provenance residual role.
@@ -3471,7 +4028,7 @@ bool IDAInstance::performPendingBasisSwitch() {
   };
 
   auto evaluateCandidateResiduals =
-      [&](uint64_t stateSetId,
+      [&](ConstraintSwitchScope scope, uint64_t stateSetId,
           CandidateResidualCertificate &certificate) -> bool {
     certificate = {};
     std::map<Equation, std::string> ownedEquations;
@@ -3485,8 +4042,16 @@ bool IDAInstance::performPendingBasisSwitch() {
       do {
         if (marco::runtime::simulation::getOptions().profiling)
           ++epochCandidateResidualCalls;
-        double value = std::abs(residualFunctions[equation](
-            acceptedConstraintCheckpoint.time, indices.data()));
+        double value;
+        try {
+          value = std::abs(residualFunctions[equation](
+              acceptedConstraintCheckpoint.time, indices.data()));
+        } catch (...) {
+          expectedConstraintFailure = true;
+          std::cerr << "stage6gd_candidate_failed equation=" << equation
+                    << " kind=callback_exception" << std::endl;
+          return false;
+        }
         if (!std::isfinite(value)) {
           return false;
         }
@@ -3512,7 +4077,7 @@ bool IDAInstance::performPendingBasisSwitch() {
     if (executionEpoch) {
       for (const ConstraintExecutionEpochEquationDescriptor &descriptor :
            constraintExecutionEpochEquations) {
-        if (descriptor.domainId == switchId &&
+        if (descriptor.domainId == scope.id &&
             descriptor.epochId == stateSetId &&
             !evaluate(descriptor.equation, descriptor.role)) {
           return false;
@@ -3521,7 +4086,7 @@ bool IDAInstance::performPendingBasisSwitch() {
     } else {
       for (const ConstraintStateSetEquationDescriptor &descriptor :
            constraintStateSetEquations) {
-        if (descriptor.componentId == switchId &&
+        if (descriptor.componentId == scope.id &&
             descriptor.stateSetId == stateSetId &&
             !evaluate(descriptor.equation, descriptor.role)) {
           return false;
@@ -3532,13 +4097,13 @@ bool IDAInstance::performPendingBasisSwitch() {
     ConstraintResidualRoleCounts expected;
     if (executionEpoch) {
       auto expectedIt = constraintExecutionEpochResidualCertificates.find(
-          {switchId, stateSetId});
+          {scope.id, stateSetId});
       if (expectedIt == constraintExecutionEpochResidualCertificates.end()) {
         return false;
       }
       expected = expectedIt->second;
     } else {
-      auto component = constraintComponents.find(switchId);
+      auto component = constraintComponents.find(scope.id);
       if (component == constraintComponents.end()) {
         return false;
       }
@@ -3588,10 +4153,10 @@ bool IDAInstance::performPendingBasisSwitch() {
       bool safe{false};
     };
 
-    auto evaluateEpoch = [&](uint64_t epochId,
-                             CandidateResult &result) -> bool {
+    auto scoreEpoch = [&](ConstraintSwitchScope scope, uint64_t epochId,
+                          CandidateResult &result) -> bool {
       auto candidate = constraintExecutionEpochs.find(
-          {switchId, epochId});
+          {scope.id, epochId});
       if (candidate == constraintExecutionEpochs.end()) {
         return false;
       }
@@ -3600,20 +4165,6 @@ bool IDAInstance::performPendingBasisSwitch() {
       result.defaultDummyScalars = candidate->second.defaultDummyScalars;
       result.avoidDummyScalars = candidate->second.avoidDummyScalars;
 
-      activeConstraintStateSets[switchId] = epochId;
-      if (!prepareConstraintComponentExecutions() ||
-          !restoreAcceptedConstraintCheckpoint()) {
-        return false;
-      }
-
-      evaluatingBasisCandidate = true;
-      int localResult =
-          solveConstraintComponents(acceptedConstraintCheckpoint.time);
-      evaluatingBasisCandidate = false;
-      if (localResult != 0) {
-        return true;
-      }
-
       std::vector<ConstraintSwitchHealthSample> healthSamples;
       for (const auto &execution : constraintComponentExecutions) {
         if (!execution->switchScope) {
@@ -3621,16 +4172,13 @@ bool IDAInstance::performPendingBasisSwitch() {
         }
         healthSamples.push_back(
             {*execution->switchScope,
-             std::max(
-                 execution->lastHealthCertificate.chart.oneNormCondition,
-                 execution->lastHealthCertificate.localClosure
-                     .oneNormCondition)});
+             execution->applicableCondition()});
       }
       result.condition = getMaximumConstraintSwitchScopeCondition(
-                             healthSamples, request.scope)
+                             healthSamples, scope)
                              .value_or(
                                  std::numeric_limits<double>::infinity());
-      if (!evaluateCandidateResiduals(epochId,
+      if (!evaluateCandidateResiduals(scope, epochId,
                                       result.residualCertificate)) {
         return true;
       }
@@ -3640,8 +4188,9 @@ bool IDAInstance::performPendingBasisSwitch() {
       std::set<Variable> outerVariables;
       for (const ConstraintExecutionEpochVariableDescriptor &descriptor :
            constraintExecutionEpochVariables) {
-        if (descriptor.domainId != switchId ||
+        if (descriptor.domainId != scope.id ||
             descriptor.epochId != epochId || descriptor.owner != "outer" ||
+            (physicalEventEntry && !stateVariablesMapping.count(descriptor.variable)) ||
             !outerVariables.insert(descriptor.variable).second) {
           continue;
         }
@@ -3653,7 +4202,8 @@ bool IDAInstance::performPendingBasisSwitch() {
               result.stateJump,
               std::abs(algebraicAndStateVariablesGetters[descriptor.variable](
                            indices.data()) -
-                       acceptedConstraintCheckpoint
+                       (physicalEventEntry ? *physicalEventEntry
+                                           : acceptedConstraintCheckpoint)
                            .modelVariables[descriptor.variable][scalar++]));
         } while (advanceVariableIndices(
             indices, variablesDimensions[descriptor.variable]));
@@ -3680,6 +4230,17 @@ bool IDAInstance::performPendingBasisSwitch() {
       result.safe = isSafeConstraintStateSetCandidate(
           true, result.condition, result.residual, result.stateJump);
       return true;
+    };
+
+    auto evaluateEpoch = [&](uint64_t epochId, CandidateResult &result) {
+      activeConstraintStateSets[switchId] = epochId;
+      if (!prepareConstraintComponentExecutions() ||
+          !restoreAcceptedConstraintCheckpoint() ||
+          !projectPhysicalEventCoordinates(request.scope, epochId))
+        return false;
+      if (solveCandidate() != 0)
+        return true;
+      return scoreEpoch(request.scope, epochId, result);
     };
 
     std::vector<CandidateResult> evaluatedCandidates;
@@ -3726,6 +4287,8 @@ bool IDAInstance::performPendingBasisSwitch() {
                                               previousStateSet)) {
           return false;
         }
+        if (expectedConstraintFailure)
+          return false;
         continue;
       }
       evaluatedCandidates.push_back(candidate);
@@ -3744,12 +4307,182 @@ bool IDAInstance::performPendingBasisSwitch() {
     }
     std::optional<uint64_t> selectedEpoch =
         selectConstraintExecutionEpoch(candidateScores);
+    // 中文：同刻多个域可能一起失效。单域候选的全局失败只属于当时的完整
+    // 配置；不能把另一域旧 chart 的失败永久归罪于这个候选。
+    // English: Simultaneously invalid domains require a complete private
+    // configuration trial. Preserve the original single-domain route first.
+    if (!selectedEpoch && modelEventConsistencyActive &&
+        activeConstraintStateSets.size() > 1) {
+      const uint64_t domainsCount = activeConstraintStateSets.size();
+      if (!chargeRequiredControl(domainsCount,
+              domainsCount * (4 * sizeof(uint64_t) + 2 * sizeof(CandidateResult)))) {
+        std::cerr << "[IDA] unsupported event configuration analysis: budget exhausted\n";
+        return false;
+      }
+      const auto baseConfiguration = activeConstraintStateSets;
+      std::vector<uint64_t> domains{switchId};
+      for (const auto &[domain, epoch] : baseConfiguration)
+        if (domain != switchId)
+          domains.push_back(domain);
+      std::vector<std::vector<uint64_t>> options;
+      uint64_t configurationsCount = 1;
+      for (uint64_t domain : domains) {
+        auto current = constraintExecutionEpochs.find(
+            {domain, baseConfiguration.at(domain)});
+        if (current == constraintExecutionEpochs.end())
+          return false;
+        const uint64_t count = current->second.transitions.size() +
+                               (domain != switchId);
+        if (!count || configurationsCount >
+                          std::numeric_limits<uint64_t>::max() / count ||
+            !chargeRequiredControl(count, count * sizeof(uint64_t))) {
+          std::cerr << "[IDA] unsupported event configuration analysis: budget exhausted\n";
+          return false;
+        }
+        configurationsCount *= count;
+        options.emplace_back();
+        if (domain != switchId)
+          options.back().push_back(baseConfiguration.at(domain));
+        options.back().insert(options.back().end(),
+                              current->second.transitions.begin(),
+                              current->second.transitions.end());
+      }
+      if (!chargeRequiredControl(configurationsCount)) {
+        std::cerr << "[IDA] unsupported event configuration analysis: budget exhausted\n";
+        return false;
+      }
+      auto restoreConfiguration = [&]() {
+        activeConstraintStateSets = baseConfiguration;
+        bool restored = prepareConstraintComponentExecutions() &&
+                        restoreAcceptedConstraintCheckpoint();
+        for (const auto &[domain, epoch] : baseConfiguration) {
+          double difference;
+          restored = restored && verifyAcceptedConstraintCheckpointRestored(
+              {ConstraintSwitchScopeKind::ExecutionDomain, domain}, epoch,
+              difference);
+        }
+        if (restored && getNumOfScalarEquations())
+          restored = rebuildIDAAfterBasisSwitch(acceptedConstraintCheckpoint.time);
+        if (!restored)
+          expectedConstraintFailure = true;
+        return restored;
+      };
+      uint64_t checkpointScalars = 0;
+      for (const auto &values : acceptedConstraintCheckpoint.modelVariables)
+        checkpointScalars += values.size();
+      auto trialConfiguration = [&](const std::vector<uint64_t> &epochs,
+                                    std::vector<CandidateResult> &scores) {
+        const uint64_t work = checkpointScalars +
+            constraintExecutionEpochGroups.size() +
+            constraintExecutionEpochVariables.size() +
+            constraintExecutionEpochEquations.size() + domains.size();
+        if (!chargeRequiredControl(work, domains.size() * sizeof(CandidateResult))) {
+          std::cerr << "[IDA] unsupported event configuration analysis: budget exhausted\n";
+          return false;
+        }
+        scores.assign(domains.size(), {});
+        for (size_t i = 0; i < domains.size(); ++i)
+          activeConstraintStateSets[domains[i]] = epochs[i];
+        if (!prepareConstraintComponentExecutions() ||
+            !restoreAcceptedConstraintCheckpoint())
+          return false;
+        for (size_t i = 0; i < domains.size(); ++i)
+          if (!projectPhysicalEventCoordinates(
+                  {ConstraintSwitchScopeKind::ExecutionDomain, domains[i]},
+                  epochs[i]))
+            return false;
+        if (solveCandidate() != 0)
+          return true; // Evaluated but unsafe, never partially published.
+        for (size_t i = 0; i < domains.size(); ++i)
+          if (!scoreEpoch({ConstraintSwitchScopeKind::ExecutionDomain, domains[i]},
+                          epochs[i], scores[i]))
+            return false;
+        return true;
+      };
+      auto safe = [](const auto &scores) {
+        return std::all_of(scores.begin(), scores.end(),
+                           [](const auto &score) { return score.safe; });
+      };
+      auto changedOthers = [&](const auto &epochs) {
+        uint64_t count = 0;
+        for (size_t i = 1; i < domains.size(); ++i)
+          count += epochs[i] != baseConfiguration.at(domains[i]);
+        return count;
+      };
+      auto order = [](const CandidateResult &score) {
+        return constraintExecutionEpochOrdering(
+            {score.epochId, score.preferDummyScalars, score.defaultDummyScalars,
+             score.avoidDummyScalars, score.condition, score.safe});
+      };
+      std::vector<uint64_t> bestEpochs, epochs(domains.size()), indices(domains.size());
+      std::vector<CandidateResult> bestScores, scores;
+      for (uint64_t candidate = 0; candidate < configurationsCount; ++candidate) {
+        for (size_t i = 0; i < domains.size(); ++i)
+          epochs[i] = options[i][indices[i]];
+        bool evaluated = trialConfiguration(epochs, scores);
+        if (!restoreConfiguration())
+          return false;
+        if (!evaluated || expectedConstraintFailure)
+          return false;
+        if (safe(scores)) {
+          bool better = bestEpochs.empty() ||
+                        changedOthers(epochs) < changedOthers(bestEpochs);
+          if (!better && changedOthers(epochs) == changedOthers(bestEpochs))
+            better = std::lexicographical_compare(scores.begin(), scores.end(),
+                bestScores.begin(), bestScores.end(),
+                [&](const auto &a, const auto &b) { return order(a) < order(b); });
+          if (better) {
+            bestEpochs = epochs;
+            bestScores = scores;
+          }
+        }
+        for (size_t i = indices.size(); i-- > 0;)
+          if (++indices[i] < options[i].size())
+            break;
+          else
+            indices[i] = 0;
+      }
+      if (bestEpochs.empty()) {
+        std::cerr << "dynamic_state_selection_required reason=no_safe_event_configuration\n";
+        return false;
+      }
+      if (!trialConfiguration(bestEpochs, scores) || expectedConstraintFailure ||
+          !safe(scores) ||
+          discontinuityCoordinator.wouldRepeatConfiguration(
+              getConstraintConfigurationSignature()) ||
+          (getNumOfScalarEquations() &&
+           !rebuildIDAAfterBasisSwitch(acceptedConstraintCheckpoint.time))) {
+        restoreConfiguration();
+        return false;
+      }
+      SolverDiscontinuityTransaction transaction{
+          SolverDiscontinuityKind::ModelEvent, 0,
+          discontinuityCoordinator.getSuperdenseIndex(),
+          discontinuityCoordinator.getSuperdenseIndex() + 1,
+          "certified complete event/basis configuration"};
+      if (discontinuityCoordinator.commit(transaction,
+              getConstraintConfigurationSignature()) !=
+          SolverDiscontinuityCoordinator::CommitResult::Committed) {
+        restoreConfiguration();
+        return false;
+      }
+      for (size_t i = 0; i < domains.size(); ++i)
+        basisSwitchCount += bestEpochs[i] != baseConfiguration.at(domains[i]);
+      ++basisEpoch; // One atomic cache/layout publication, not one per trial.
+      std::cerr << "[IDA] event configuration committed domains=" << domains.size()
+                << " basis_epoch=" << basisEpoch << " time="
+                << std::setprecision(17) << acceptedConstraintCheckpoint.time << '\n';
+      return saveAcceptedConstraintCheckpoint(acceptedConstraintCheckpoint.time);
+    }
     if (!selectedEpoch) {
       std::cerr << "dynamic_state_selection_required switch_scope="
                 << switchScopeName << " switch_id=" << switchId
                 << " time=" << request.trialTime
                 << " condition=" << request.condition
-                << " reason=no_safe_execution_epoch" << std::endl;
+                << " reason=no_safe_execution_epoch"
+                 " (no certified joint basis passes the original equations, "
+                 "closure and condition checks; further joint state search is unsupported)"
+              << std::endl;
       return false;
     }
 
@@ -3800,7 +4533,8 @@ bool IDAInstance::performPendingBasisSwitch() {
     }
     ++basisSwitchCount;
     ++basisEpoch;
-    saveAcceptedConstraintCheckpoint(acceptedConstraintCheckpoint.time);
+    if (!saveAcceptedConstraintCheckpoint(acceptedConstraintCheckpoint.time))
+      return false;
     std::cerr << std::setprecision(17)
               << "[stage6g-runtime-probe] basis_epoch=" << basisEpoch
               << " event=execution_epoch_switched domain="
@@ -3851,7 +4585,8 @@ bool IDAInstance::performPendingBasisSwitch() {
 
   active->second = standby->stateSetId;
   if (!prepareConstraintComponentExecutions() ||
-      !restoreAcceptedConstraintCheckpoint()) {
+      !restoreAcceptedConstraintCheckpoint() ||
+      !projectPhysicalEventCoordinates(request.scope, standby->stateSetId)) {
     rollbackConstraintStateSetSwitch(request.scope, previousStateSet);
     return false;
   }
@@ -3870,6 +4605,7 @@ bool IDAInstance::performPendingBasisSwitch() {
     if (descriptor.componentId != switchId ||
         descriptor.stateSetId != standby->stateSetId ||
         descriptor.owner != "outer" ||
+        (physicalEventEntry && !stateVariablesMapping.count(descriptor.variable)) ||
         !capturedOuterVariables.insert(descriptor.variable).second) {
       continue;
     }
@@ -3883,7 +4619,7 @@ bool IDAInstance::performPendingBasisSwitch() {
                                 [descriptor.variable](indices.data()),
                             std::nullopt, descriptor.name};
       auto state = stateVariablesMapping.find(descriptor.variable);
-      if (state != stateVariablesMapping.end()) {
+      if (!physicalEventEntry && state != stateVariablesMapping.end()) {
         value.derivative = derivativeVariablesGetters[state->second](
             indices.data());
       }
@@ -3891,9 +4627,7 @@ bool IDAInstance::performPendingBasisSwitch() {
     } while (advanceVariableIndices(indices, dimensions));
   }
 
-  evaluatingBasisCandidate = true;
-  int localResult = solveConstraintComponents(acceptedConstraintCheckpoint.time);
-  evaluatingBasisCandidate = false;
+  int localResult = solveCandidate();
   double condition = std::numeric_limits<double>::infinity();
   double residual = std::numeric_limits<double>::infinity();
   CandidateResidualCertificate residualCertificate;
@@ -3905,15 +4639,13 @@ bool IDAInstance::performPendingBasisSwitch() {
       }
       healthSamples.push_back(
           {*execution->switchScope,
-           std::max(execution->lastHealthCertificate.chart.oneNormCondition,
-                    execution->lastHealthCertificate.localClosure
-                        .oneNormCondition)});
+           execution->applicableCondition()});
     }
     condition = getMaximumConstraintSwitchScopeCondition(healthSamples,
                                                          request.scope)
                     .value_or(std::numeric_limits<double>::infinity());
     if (std::isfinite(condition) &&
-        evaluateCandidateResiduals(standby->stateSetId,
+        evaluateCandidateResiduals(request.scope, standby->stateSetId,
                                    residualCertificate)) {
       residual = residualCertificate.maximum;
     }
@@ -4041,7 +4773,8 @@ bool IDAInstance::performPendingBasisSwitch() {
   }
   ++basisSwitchCount;
   ++basisEpoch;
-  saveAcceptedConstraintCheckpoint(acceptedConstraintCheckpoint.time);
+  if (!saveAcceptedConstraintCheckpoint(acceptedConstraintCheckpoint.time))
+    return false;
   std::cerr << std::setprecision(17)
             << "[stage6g-runtime-probe] basis_epoch=" << basisEpoch
             << " event=basis_switched component=" << switchId
@@ -4078,322 +4811,6 @@ void IDAInstance::idaErrorHandler(int errorCode, const char *module,
             << " " << (message ? message : "") << std::endl;
 }
 
-bool IDAInstance::applyConstraintSchur(realtype time, realtype alpha) {
-  // 中文：按 execution-group DAG 传播 dz/ds，并把完整
-  // R_s - R_z J_zz^{-1} G_s 写回 outer sparse Jacobian；每组每次只分解一次
-  // J_zz，禁止把有依赖的 groups 当成独立 Schur blocks。
-  // English: Propagate dz/ds through the execution-group DAG and write the full
-  // R_s - R_z J_zz^{-1} G_s correction into the outer sparse Jacobian. Each
-  // group factorizes J_zz once per call; dependent groups are never treated as
-  // independent Schur blocks.
-  std::vector<double> outerErrorWeights;
-  if (idaMemory != nullptr && variablesVector != nullptr &&
-      scalarVariablesNumber > 0) {
-    N_Vector errorWeights = N_VClone(variablesVector);
-    if (errorWeights != nullptr) {
-      if (IDAGetErrWeights(idaMemory, errorWeights) == IDA_SUCCESS) {
-        const realtype *data = N_VGetArrayPointer(errorWeights);
-        outerErrorWeights.assign(data, data + scalarVariablesNumber);
-      }
-      N_VDestroy(errorWeights);
-    }
-  }
-  std::map<JacobianColumn,
-           std::pair<ConstraintComponentExecutionRuntime *, uint64_t>>
-      localColumnOwners;
-  for (const auto &execution : constraintComponentExecutions) {
-    for (const auto &[column, localIndex] : execution->localColumnIndices) {
-      localColumnOwners.emplace(
-          column, std::make_pair(execution.get(), localIndex));
-    }
-  }
-
-  // 中文：第一遍按拓扑序求每组 total dz/ds；若 coupling column 来自上游
-  // local group，则通过已传播 response 合成 G_s，而不是当作独立外部列。
-  // English: The first pass computes each group's total dz/ds in topological
-  // order. If a coupling column belongs to an upstream local group, compose it
-  // through the propagated response instead of treating it as independent.
-  for (const auto &executionPtr : constraintComponentExecutions) {
-    ConstraintComponentExecutionRuntime &execution = *executionPtr;
-    if (!execution.solver->factorizeCurrentJacobian(time)) {
-      std::cerr << "stage6gb_component_requires_c3 execution_group="
-                << execution.executionGroupId
-                << " reason=local_jacobian_singular"
-                << " time=" << time << std::endl;
-      return false;
-    }
-    ++execution.schurFactorizations;
-
-    execution.totalResponses.clear();
-    for (const JacobianColumn &outerColumn :
-         execution.outerCouplingColumns) {
-      std::vector<double> localRightHandSide(execution.localScalars, 0);
-      for (uint64_t row = 0; row < execution.localScalarRows.size(); ++row) {
-        const auto &[equation, equationIndices] =
-            execution.localScalarRows[row];
-        std::vector<JacobianColumn> accesses =
-            computeAccessedJacobianColumns(equation, equationIndices.data(),
-                                           true);
-        double directDerivative = 0;
-        if (std::find(accesses.begin(), accesses.end(), outerColumn) !=
-            accesses.end()) {
-          double direct = 0;
-          if (!evaluateConstraintJacobian(
-                  execution, equation, equationIndices, outerColumn, time,
-                  alpha, direct)) {
-            std::cerr << "stage7c_component_requires_c3 group="
-                      << execution.executionGroupId
-                      << " reason=missing_direct_gs_jacobian_callback"
-                      << std::endl;
-            return false;
-          }
-          directDerivative += direct;
-        }
-
-        std::vector<double> crossDerivatives;
-        std::vector<double> dependencyResponses;
-        for (const JacobianColumn &access : accesses) {
-          auto owner = localColumnOwners.find(access);
-          if (owner == localColumnOwners.end() ||
-              owner->second.first == &execution) {
-            continue;
-          }
-          ConstraintComponentExecutionRuntime &dependency =
-              *owner->second.first;
-          auto response = dependency.totalResponses.find(outerColumn);
-          if (response == dependency.totalResponses.end()) {
-            continue;
-          }
-          double crossDerivative = 0;
-          if (!evaluateConstraintJacobian(
-                  execution, equation, equationIndices, access, time, 0.0,
-                  crossDerivative)) {
-            std::cerr << "stage7c_component_requires_c3 group="
-                      << execution.executionGroupId
-                      << " dependency=" << dependency.executionGroupId
-                      << " reason=missing_cross_group_jacobian_callback"
-                      << std::endl;
-            return false;
-          }
-          crossDerivatives.push_back(crossDerivative);
-          dependencyResponses.push_back(
-              response->second[owner->second.second]);
-        }
-        double totalDerivative = 0;
-        if (!composeExecutionGroupDerivative(
-                directDerivative, crossDerivatives, dependencyResponses,
-                totalDerivative)) {
-          std::cerr << "stage7c_component_requires_c3 group="
-                    << execution.executionGroupId
-                    << " reason=invalid_cross_group_sensitivity"
-                    << std::endl;
-          return false;
-        }
-        localRightHandSide[row] = totalDerivative;
-      }
-
-      std::vector<double> response;
-      if (!execution.solver->solveCurrentJacobian(localRightHandSide,
-                                                   response)) {
-        std::cerr << "stage6gb_component_requires_c3 component="
-                  << execution.executionGroupId
-                  << " reason=schur_right_hand_side_solve_failed"
-                  << std::endl;
-        return false;
-      }
-      ++execution.schurRightHandSides;
-      execution.totalResponses.emplace(outerColumn, std::move(response));
-    }
-
-    double maximumResponseAmplification = 0;
-    bool responseAvailable = !execution.totalResponses.empty();
-    for (const auto &[outerColumn, response] : execution.totalResponses) {
-      uint64_t flatColumn =
-          variableOffsets[outerColumn.first] +
-          getVariableFlatIndex(variablesDimensions[outerColumn.first],
-                               outerColumn.second);
-      double outerPerturbation = 0;
-      if (flatColumn < outerErrorWeights.size() &&
-          outerErrorWeights[flatColumn] > 0 &&
-          std::isfinite(outerErrorWeights[flatColumn])) {
-        outerPerturbation = 1.0 / outerErrorWeights[flatColumn];
-      } else if (outerColumn.first < variableNominalGetters.size() &&
-                 variableNominalGetters[outerColumn.first] != nullptr) {
-        outerPerturbation = variableNominalGetters[outerColumn.first](
-            outerColumn.second.data());
-      } else {
-        double value = algebraicAndStateVariablesGetters[outerColumn.first](
-            outerColumn.second.data());
-        outerPerturbation = std::max(1.0, std::abs(value));
-      }
-      if (!(outerPerturbation > 0) || !std::isfinite(outerPerturbation) ||
-          response.size() != execution.localScalars) {
-        maximumResponseAmplification =
-            std::numeric_limits<double>::infinity();
-        break;
-      }
-      for (uint64_t localScalar = 0; localScalar < response.size();
-           ++localScalar) {
-        double localNominal =
-            execution.solver->getScalarVariableNominal(localScalar);
-        if (!(localNominal > 0) || !std::isfinite(localNominal) ||
-            !std::isfinite(response[localScalar])) {
-          maximumResponseAmplification =
-              std::numeric_limits<double>::infinity();
-          break;
-        }
-        maximumResponseAmplification =
-            std::max(maximumResponseAmplification,
-                     std::abs(response[localScalar]) * outerPerturbation /
-                         localNominal);
-      }
-    }
-    execution.lastHealthCertificate.responseAvailable = responseAvailable;
-    execution.lastHealthCertificate.responseAmplification =
-        maximumResponseAmplification;
-    if (responseAvailable &&
-        maximumResponseAmplification >=
-            execution.maximumResponseAmplification) {
-      execution.maximumResponseAmplification = maximumResponseAmplification;
-      execution.maximumResponseAmplificationTime = time;
-    }
-    ConstraintBasisHealthAction responseHealth =
-        classifyConstraintBasisHealth(execution.lastHealthCertificate, false);
-    if (responseHealth != ConstraintBasisHealthAction::Accept &&
-        execution.switchScope &&
-        !isConstraintBasisSwitchDisabled() && !evaluatingBasisCandidate &&
-        !pendingBasisSwitch) {
-      pendingBasisSwitch = PendingBasisSwitch{
-          *execution.switchScope, execution.stateSetId, time,
-          std::max(execution.lastHealthCertificate.chart.oneNormCondition,
-                   execution.lastHealthCertificate.localClosure
-                       .oneNormCondition),
-          "schur_response"};
-      if (isStage6GRuntimeProbeEnabled()) {
-        std::cerr << std::setprecision(17)
-                  << "[stage6g-runtime-probe] basis_epoch=" << basisEpoch
-                  << " event=switch_requested switch_scope="
-                  << (execution.switchScope->kind ==
-                              ConstraintSwitchScopeKind::ExecutionDomain
-                          ? "execution_domain"
-                          : "semantic_component")
-                  << " switch_id=" << execution.switchScope->id
-                  << " execution_group=" << execution.executionGroupId
-                  << " state_set=" << execution.stateSetId
-                  << " trial_time=" << time
-                  << " response_amplification="
-                  << maximumResponseAmplification
-                  << " phase=schur_response reason="
-                  << (responseHealth == ConstraintBasisHealthAction::Unsafe
-                          ? "unsafe_domain_response"
-                          : "domain_response_hysteresis")
-                  << std::endl;
-      }
-    }
-
-    for (Equation equation : execution.outerEquations) {
-      std::vector<int64_t> equationIndices;
-      getEquationBeginIndices(equation, equationIndices);
-      do {
-        std::vector<JacobianColumn> allAccesses =
-            computeAccessedJacobianColumns(equation, equationIndices.data(),
-                                           true);
-        std::set<uint64_t> localComponents;
-        for (const JacobianColumn &column : allAccesses) {
-          auto component = execution.localColumnComponents.find(column);
-          if (component != execution.localColumnComponents.end()) {
-            localComponents.insert(component->second);
-          }
-        }
-        if (localComponents.empty()) {
-          continue;
-        }
-
-        std::set<JacobianColumn> rowCouplingColumns;
-        for (uint64_t localComponent : localComponents) {
-          const auto &columns =
-              execution.componentOuterCouplingColumns[localComponent];
-          rowCouplingColumns.insert(columns.begin(), columns.end());
-        }
-
-        std::vector<double> rz(execution.localScalars, 0);
-        for (uint64_t localColumn = 0;
-             localColumn < execution.localScalarColumns.size();
-             ++localColumn) {
-          const JacobianColumn &column =
-              execution.localScalarColumns[localColumn];
-          if (std::find(allAccesses.begin(), allAccesses.end(), column) ==
-              allAccesses.end()) {
-            continue;
-          }
-          double value = 0;
-          if (!evaluateConstraintJacobian(execution, equation,
-                                          equationIndices, column, time, 0.0,
-                                          value)) {
-            std::cerr << "stage6gb_component_requires_c3 component="
-                      << execution.executionGroupId
-                      << " reason=missing_rz_jacobian_callback" << std::endl;
-            return false;
-          }
-          rz[localColumn] = value;
-        }
-
-        uint64_t scalarEquationIndex =
-            equationOffsets[equation] +
-            getEquationFlatIndex(equationIndices, equationRanges[equation]);
-        auto &jacobianRow = jacobianMatrixData[scalarEquationIndex];
-        for (const JacobianColumn &column : rowCouplingColumns) {
-          auto response = execution.totalResponses.find(column);
-          if (response == execution.totalResponses.end()) {
-            std::cerr << "stage7c_component_requires_c3 group="
-                      << execution.executionGroupId
-                      << " reason=missing_schur_local_response" << std::endl;
-            return false;
-          }
-          double correction = 0;
-          for (uint64_t localColumn = 0;
-               localColumn < execution.localScalars; ++localColumn) {
-            correction += rz[localColumn] * response->second[localColumn];
-          }
-          sunindextype flatColumn = static_cast<sunindextype>(
-              variableOffsets[column.first] +
-              getVariableFlatIndex(variablesDimensions[column.first],
-                                   column.second));
-          auto entry = std::find_if(
-              jacobianRow.begin(), jacobianRow.end(),
-              [&](const std::pair<sunindextype, double> &candidate) {
-                return candidate.first == flatColumn;
-              });
-          if (entry == jacobianRow.end()) {
-            std::cerr << "stage6gb_component_requires_c3 component="
-                      << execution.executionGroupId
-                      << " reason=missing_schur_sparsity_entry" << std::endl;
-            return false;
-          }
-          entry->second -= correction;
-          ++execution.schurFillEntries;
-        }
-      } while (advanceEquationIndices(equationIndices,
-                                      equationRanges[equation]));
-    }
-
-    if (getStage6GRuntimeProbeMode() == Stage6GRuntimeProbeMode::Trace) {
-      std::cerr << "[stage6g-runtime-probe] sample=schur"
-                << " execution_group=" << execution.executionGroupId
-                << " dependencies=" << execution.dependencies.size()
-                << " jzz_rows=" << execution.localScalars
-                << " gs_columns=" << execution.outerCouplingColumns.size()
-                << " rz_rows=" << execution.outerEquations.size()
-                << " factorizations=" << execution.schurFactorizations
-                << " rhs_solves=" << execution.schurRightHandSides
-                << " fill_entries=" << execution.schurFillEntries
-                << " response_amplification="
-                << maximumResponseAmplification
-                << std::endl;
-    }
-  }
-  return true;
-}
 Variable IDAInstance::addAlgebraicVariable(uint64_t rank,
                                            const uint64_t *dimensions,
                                            VariableGetter getterFunction,
@@ -4409,6 +4826,7 @@ Variable IDAInstance::addAlgebraicVariable(uint64_t rank,
     std::cerr << std::endl;
   }
 
+  // 中文：登记偏移与形状，使生成代码和求解器按相同坐标定位变量。
   // Add variable offset and dimensions.
   assert(variableOffsets.size() == variablesDimensions.size() + 1);
 
@@ -4425,6 +4843,7 @@ Variable IDAInstance::addAlgebraicVariable(uint64_t rank,
   size_t offset = variableOffsets.back();
   variableOffsets.push_back(offset + flatSize);
 
+  // 中文：两个方向的访问器必须对应同一物理存储。
   // Store the getter and setter functions.
   algebraicAndStateVariablesGetters.push_back(getterFunction);
   algebraicAndStateVariablesSetters.push_back(setterFunction);
@@ -4485,6 +4904,7 @@ Variable IDAInstance::addStateVariable(uint64_t rank,
 
   assert(variableOffsets.size() == getNumOfArrayVariables() + 1);
 
+  // 中文：状态量与代数量共享扁平坐标空间，登记时保留原数组形状。
   // Add variable offset and dimensions.
   VariableDimensions variableDimensions(rank);
   uint64_t flatSize = 1;
@@ -4496,15 +4916,18 @@ Variable IDAInstance::addStateVariable(uint64_t rank,
 
   variablesDimensions.push_back(variableDimensions);
 
+  // 中文：每个状态数组在扁平布局中只有一个起点。
   // Store the position of the start of the flattened array.
   uint64_t offset = variableOffsets.back();
   variableOffsets.push_back(offset + flatSize);
 
+  // 中文：状态访问器与下方的导数访问器按相同坐标配对。
   // Store the getter and setter functions for the state variable.
   algebraicAndStateVariablesGetters.push_back(stateGetterFunction);
   algebraicAndStateVariablesSetters.push_back(stateSetterFunction);
   variableNominalGetters.push_back(nullptr);
 
+  // 中文：状态导数有独立存储，不能复用值访问器。
   // Store the getter and setter functions for the derivative variable.
   derivativeVariablesGetters.push_back(derivativeGetterFunction);
   derivativeVariablesSetters.push_back(derivativeSetterFunction);
@@ -4554,6 +4977,7 @@ Equation IDAInstance::addEquation(const int64_t *ranges, uint64_t equationRank,
     std::cerr << std::endl;
   }
 
+  // 中文：每个索引轴的起止位置共同定义方程的实际行域。
   // Add the start and end dimensions of the current equation.
   MultidimensionalRange eqRanges = {};
   uint64_t flatSize = 1;
@@ -4664,172 +5088,6 @@ void IDAInstance::setResidualFunction(Equation equation,
   }
 }
 
-void IDAInstance::invalidateBatchJacobian(Equation equation) {
-  if (equation >= batchJacobianFunctions.size()) return;
-  if (initialized && batchJacobianFunctions[equation].function)
-    batchJacobianRegistrationValid = false;
-  batchJacobianFunctions[equation] = {};
-}
-
-// 中文：批量注册须与已有标量行、变量和回调一致；覆盖不完整不能发布半套加速布局。
-// English: Batch registration must agree with existing scalar rows, variables and callbacks;
-// incomplete coverage cannot publish a partial accelerated layout.
-bool IDAInstance::validateBatchRegistration() const {
-  if (batchResidualRegistrationValid && batchJacobianRegistrationValid)
-    return true;
-  std::cerr << "[IDA] Invalid or stale V1 batch callback registration\n";
-  return false;
-}
-
-bool IDAInstance::setBatchResidualFunctionV1(
-    Equation equation, uint64_t count, BatchResidualFunctionV1 function) {
-  if (initialized || equation >= getNumOfVectorizedEquations() || !function ||
-      !count ||
-      count != getDeclaredEquationFlatSize(equation) ||
-      (equation < batchResidualFunctions.size() &&
-       batchResidualFunctions[equation].function)) {
-    batchResidualRegistrationValid = false;
-    return false;
-  }
-  if (batchResidualFunctions.size() <= equation)
-    batchResidualFunctions.resize(equation + 1);
-  batchResidualFunctions[equation] = {function, count};
-  return true;
-}
-
-bool IDAInstance::chargeBatchAnalysis(uint64_t work, uint64_t storage) {
-  if (!batchAnalysisLimitRead) {
-    batchAnalysisLimitRead = true;
-    if (const char *text = std::getenv("MARCO_IDA_BATCH_WORK_LIMIT")) {
-      char *end = nullptr;
-      auto limit = std::strtoull(text, &end, 10);
-      if (!*text || *text == '-' || *end)
-        limit = 0;
-      batchAnalysisWork = std::min<uint64_t>(batchAnalysisWork, limit);
-    }
-  }
-  if (work > batchAnalysisWork || storage > batchAnalysisStorage) {
-    if ((batchAnalysisWork || batchAnalysisStorage) &&
-        marco::runtime::simulation::getOptions().profiling)
-      std::cerr << "[ida-batch-budget] requested_work=" << work
-                << " remaining_work=" << batchAnalysisWork
-                << " requested_storage=" << storage
-                << " remaining_storage=" << batchAnalysisStorage << "\n";
-    batchAnalysisWork = batchAnalysisStorage = 0;
-    return false;
-  }
-  batchAnalysisWork -= work;
-  batchAnalysisStorage -= storage;
-  return true;
-}
-
-bool IDAInstance::setBatchJacobianFunctionV1(
-    Equation equation, uint64_t count, BatchJacobianFunctionV1 function,
-    uint64_t numVariables, const uint64_t *variables) {
-  if (initialized || equation >= getNumOfVectorizedEquations() || !function ||
-      !count || count != getDeclaredEquationFlatSize(equation) ||
-      !numVariables || numVariables > getNumOfArrayVariables() || !variables ||
-      (equation < batchJacobianFunctions.size() &&
-       batchJacobianFunctions[equation].function)) {
-    batchJacobianRegistrationValid = false;
-    return false;
-  }
-  std::set<Variable> unique;
-  for (uint64_t i = 0; i < numVariables; ++i)
-    if (variables[i] >= getNumOfArrayVariables() ||
-        !unique.insert(variables[i]).second) {
-      batchJacobianRegistrationValid = false;
-      return false;
-    }
-  // 中文：契约校验为必需步骤；可选计划或存储分配失败不能拒绝标量 Jacobian 回调原本支持的模型。
-  // Contract validation is mandatory. Optional plan/storage failure must not
-  // reject a model already served by its scalar Jacobian callbacks.
-  const uint64_t newDescriptors = equation < batchJacobianFunctions.size()
-                                      ? 0
-                                      : equation + 1 - batchJacobianFunctions.size();
-  if (!chargeBatchAnalysis(numVariables + newDescriptors + 1,
-                           newDescriptors * sizeof(BatchJacobianDescriptorV1) +
-                               2 * numVariables * sizeof(uint64_t)))
-    return true;
-  if (batchJacobianFunctions.size() <= equation)
-    batchJacobianFunctions.resize(equation + 1);
-  auto &descriptor = batchJacobianFunctions[equation];
-  descriptor.function = function;
-  descriptor.count = count;
-  descriptor.variables.assign(variables, variables + numVariables);
-  return true;
-}
-
-bool IDAInstance::setBatchTangentFunctionV2(
-    Equation equation, uint64_t count, BatchJacobianFunctionV1 function,
-    uint64_t numVariables, const uint64_t *variables) {
-  if (!setBatchJacobianFunctionV1(equation, count, function,
-                                 numVariables, variables))
-    return false;
-  // 中文：有效注册可以因可选存储不足而放弃，标量后备仍完整；两个版本使用相同身份及失效规则。
-  // A valid registration may decline optional storage; scalar fallback is
-  // still complete. Both versions retain identical identity/invalidation.
-  if (equation < batchJacobianFunctions.size() &&
-      batchJacobianFunctions[equation].function)
-    batchJacobianFunctions[equation].pureTangent = true;
-  return true;
-}
-
-bool IDAInstance::setBatchPreparedTangentV3(
-    Equation equation, uint64_t count, BatchPreparedTangentFunctionV3 function,
-    const void *layoutIdentity, uint64_t slots) {
-  auto invalid = [&] { batchJacobianRegistrationValid = false; return false; };
-  if (initialized || equation >= getNumOfVectorizedEquations() || !function ||
-      !layoutIdentity || !slots || slots > 16000000 / (sizeof(double) + 1) ||
-      count != getDeclaredEquationFlatSize(equation)) return invalid();
-  // 中文：V2 可选存储缺失仅表示优化未命中，标量后备仍有效；上面的基础 ABI 校验仍必须执行。
-  // Missing optional V2 storage is an optimization miss. Its scalar fallback
-  // remains valid; basic ABI validation above is still mandatory.
-  if (equation >= batchJacobianFunctions.size() ||
-      !batchJacobianFunctions[equation].function) return true;
-  auto &plan = batchJacobianFunctions[equation];
-  if (!plan.pureTangent || plan.count != count || plan.preparedFunction)
-    return invalid();
-  for (const auto &other : batchJacobianFunctions)
-    if (other.preparedIdentity == layoutIdentity && other.preparedSlots != slots)
-      return invalid();
-  if (!chargeBatchAnalysis(1)) return true;
-  plan.preparedFunction = function;
-  plan.preparedIdentity = layoutIdentity;
-  plan.preparedSlots = slots;
-  return true;
-}
-
-bool IDAInstance::prepareBatchPrimalStorage() {
-  for (auto &plan : batchJacobianFunctions) {
-    if (!plan.enabled || !plan.preparedFunction) continue;
-    if (!chargeBatchAnalysis(batchPreparedGroups.size() + 1)) continue;
-    auto found = std::find_if(batchPreparedGroups.begin(), batchPreparedGroups.end(),
-        [&](const auto &group) { return group.identity == plan.preparedIdentity; });
-    if (found != batchPreparedGroups.end()) {
-      if (found->values.size() != plan.preparedSlots) return false;
-      plan.preparedGroup = std::distance(batchPreparedGroups.begin(), found);
-      continue;
-    }
-    const uint64_t bytes = plan.preparedSlots * (sizeof(double) + 1) +
-                           2 * sizeof(BatchPreparedGroup);
-    // 中文：不能因请求过大的可选工作区耗尽剩余账本；只计实际预检工作并保留 V2。
-    // Do not consume the remaining ledger merely by requesting an oversized
-    // optional workspace; account for the actual preflight and keep V2.
-    if (!chargeBatchAnalysis(1)) continue;
-    if (bytes > batchAnalysisStorage) continue;
-    if (!chargeBatchAnalysis(1, bytes)) continue;
-    plan.preparedGroup = batchPreparedGroups.size();
-    batchPreparedGroups.push_back({plan.preparedIdentity,
-        std::vector<double>(plan.preparedSlots),
-        std::vector<uint8_t>(plan.preparedSlots, 0)});
-    if (marco::runtime::simulation::getOptions().profiling)
-      std::cerr << "[ida-batch-preparation] group=" << plan.preparedGroup
-                << " slots=" << plan.preparedSlots << "\n";
-  }
-  return true;
-}
-
 void IDAInstance::invalidateScalarPolynomial(Equation equation) {
   if (scalarPolynomials.erase(equation) && initialized) {
     // 中文：活动组件 solver 保留注册时的回调绑定，定义改变后不能继承旧执行的多项式证明。
@@ -4917,377 +5175,13 @@ bool IDAInstance::setScalarExplicitV1(Equation equation, Variable matched,
   return true;
 }
 
-bool IDAInstance::setBatchJacobianSupportV1(
-    Equation equation, Variable variable, JacobianSupportFunctionV1 function,
-    uint64_t queryWork) {
-  auto invalid = [&] { batchJacobianRegistrationValid = false; return false; };
-  if (initialized || !function || !queryWork || queryWork > 1000000 ||
-      equation >= getNumOfVectorizedEquations() ||
-      variable >= getNumOfArrayVariables()) return invalid();
-  // 中文：setBatchJacobianFunctionV1 可以合法地放弃描述符存储；端点有效且仅可选账本耗尽时保留标量执行。
-  // setBatchJacobianFunctionV1 may legitimately decline descriptor storage.
-  // Valid endpoints with an exhausted optional ledger retain scalar execution.
-  if (!batchAnalysisWork && (equation >= batchJacobianFunctions.size() ||
-                            !batchJacobianFunctions[equation].function))
-    return true;
-  if (equation >= batchJacobianFunctions.size()) return invalid();
-  auto &plan = batchJacobianFunctions[equation];
-  if (!plan.function ||
-      std::find(plan.variables.begin(), plan.variables.end(), variable) ==
-          plan.variables.end()) return invalid();
-  for (const auto &entry : plan.supports)
-    if (entry.variable == variable) return invalid();
-  if (!chargeBatchAnalysis(plan.supports.size() + 1,
-          2 * (plan.supports.size() + 1) * sizeof(plan.supports.front())))
-    return true;
-  plan.supports.push_back({variable, function, queryWork});
-  return true;
-}
-
-// 中文：在初始化或结构变更时建立颜色与 scatter；计算支持集可更精确，物理 CSR 顺序仍保持。
-// English: Build colors and scatter at initialization or structural change; computation
-// support may be tighter while physical CSR ordering is retained.
-bool IDAInstance::prepareBatchJacobianPlans() {
-  if (threadPool.getNumOfThreads() != 1 || !constraintComponents.empty())
-    return true;
-  const uint64_t columns = getNumOfScalarVariables();
-  // 中文：在细化消耗剩余可选预算前先保留保守计划和工作区，细化失败不能禁用它们。
-  // Preserve conservative plans and workspace before spending the remaining
-  // optional ledger on refinement. A missed refinement cannot disable them.
-  for (bool refining : {false, true}) {
-  uint64_t maximumRows = 0;
-  for (Equation equation = 0; equation < batchJacobianFunctions.size(); ++equation) {
-    auto &registered = batchJacobianFunctions[equation];
-    BatchJacobianDescriptorV1 candidate;
-    if (refining) {
-      if (!registered.enabled || registered.supports.empty() ||
-          !chargeBatchAnalysis(registered.variables.size() + 1,
-                               registered.variables.size() * sizeof(Variable)))
-        continue;
-      candidate.function = registered.function;
-      candidate.count = registered.count;
-      candidate.variables = registered.variables;
-    }
-    auto &plan = refining ? candidate : registered;
-    if (marco::runtime::simulation::getOptions().profiling)
-      std::cerr << "[ida-batch-plan] equation=" << equation
-                << " refinement=" << refining
-                << " rows=" << plan.count
-                << " row_metadata_complete=" << plan.rowMetadataComplete
-                << " remaining_work=" << batchAnalysisWork
-                << " remaining_storage=" << batchAnalysisStorage << "\n";
-    if (!plan.function || !plan.rowMetadataComplete)
-      continue;
-    if (!chargeBatchAnalysis(columns + plan.count,
-          columns * (sizeof(std::vector<uint64_t>) + 3 * sizeof(int64_t)) +
-          plan.count * sizeof(std::vector<uint64_t>)))
-      continue;
-    std::vector<std::vector<uint64_t>> users(columns);
-    std::vector<int64_t> color(columns, -1), forbidden(columns, -1);
-    const uint64_t first = equationOffsets[equation];
-    bool available = true;
-    // 中文：该 mask 只细化计算；物理 CSR 条目及顺序仍与注册完全一致，被排除条目明确赋零。
-    // This mask refines computation only. Physical CSR entries and their order
-    // remain exactly as registered; excluded entries are explicitly zeroed.
-    std::vector<std::vector<uint8_t>> support;
-    if (refining) {
-      if (!chargeBatchAnalysis(plan.count,
-              plan.count * sizeof(std::vector<uint8_t>))) continue;
-      support.resize(plan.count);
-      uint64_t searchWork = 1;
-      for (size_t size = variableOffsets.size(); size; size >>= 1) ++searchWork;
-      for (uint64_t row = 0; row < plan.count && available; ++row) {
-        const auto &entries = jacobianMatrixData[first + row];
-        if (!chargeBatchAnalysis(entries.size() * (registered.supports.size() + searchWork),
-                                 entries.size())) {
-          available = false;
-          break;
-        }
-        support[row].reserve(entries.size());
-        for (const auto &entry : entries) {
-          if (entry.first < 0 || static_cast<uint64_t>(entry.first) >= columns)
-            return false;
-          auto upper = std::upper_bound(variableOffsets.begin(),
-                                        variableOffsets.end(), entry.first);
-          auto variable = std::distance(variableOffsets.begin(), upper) - 1;
-          int32_t possible = 1;
-          for (const auto &binding : registered.supports)
-            if (binding.variable == static_cast<uint64_t>(variable)) {
-              if (!chargeBatchAnalysis(binding.queryWork)) {
-                available = false;
-                break;
-              }
-              possible = binding.function(row, entry.first - variableOffsets[variable]);
-              break;
-            }
-          if (!available) break;
-          if (possible != 0 && possible != 1) return false;
-          support[row].push_back(possible);
-        }
-      }
-    }
-    auto supported = [&](uint64_t row, uint64_t entry) {
-      return support.empty() || support[row][entry] != 0;
-    };
-    for (uint64_t row = 0; row < plan.count && available; ++row) {
-      const auto &entries = jacobianMatrixData[first + row];
-      if (!chargeBatchAnalysis(entries.size(),
-                               2 * entries.size() * sizeof(uint64_t))) {
-        available = false;
-        break;
-      }
-      for (uint64_t position = 0; position < entries.size(); ++position) {
-        const auto &entry = entries[position];
-        if (entry.first < 0 || static_cast<uint64_t>(entry.first) >= columns)
-          return false;
-        if (supported(row, position)) users[entry.first].push_back(row);
-      }
-    }
-    // 中文：完整邻接列表相同的列构成可互换 clique，包含交错数组坐标。
-    //       哈希只定位候选，每个接受组都核对完整列表；按首列访问组、按标量顺序访问成员，保证着色确定性。
-    // Equal complete incidence lists identify a clique of interchangeable
-    // columns, including interleaved array coordinates. Hashes only locate
-    // candidates: every accepted group checks the full list. Visit groups by
-    // their first column and members in scalar order for deterministic coloring.
-    std::unordered_map<uint64_t, std::vector<uint64_t>> candidates;
-    std::vector<std::vector<uint64_t>> groups;
-    for (uint64_t column = 0; column < columns && available; ++column) {
-      if (users[column].empty()) continue;
-      if (!chargeBatchAnalysis(users[column].size() + 1, 2 * sizeof(uint64_t))) {
-        available = false;
-        break;
-      }
-      uint64_t hash = 14695981039346656037ull;
-      for (uint64_t row : users[column])
-        hash = (hash ^ row) * 1099511628211ull;
-      auto found = candidates.find(hash);
-      uint64_t selectedGroup = groups.size();
-      if (found != candidates.end()) {
-        for (uint64_t index : found->second) {
-          if (!chargeBatchAnalysis(users[column].size() + 1)) {
-            available = false;
-            break;
-          }
-          if (users[column] == users[groups[index].front()]) {
-            selectedGroup = index;
-            break;
-          }
-        }
-      }
-      if (!available) break;
-      if (selectedGroup == groups.size()) {
-        if (!chargeBatchAnalysis(1, 128 + 2 * sizeof(groups.front()))) {
-          available = false;
-          break;
-        }
-        candidates[hash].push_back(selectedGroup);
-        groups.emplace_back();
-      }
-      groups[selectedGroup].push_back(column);
-    }
-    uint64_t colors = 0;
-    for (const auto &group : groups) {
-      if (!available) break;
-      const uint64_t column = group.front();
-      // 中文：所有成员在 clique 外具有相同邻居；只检查一次这些邻居，再为组内成员分配不同颜色。
-      // All members have exactly the same neighbors outside their own clique.
-      // Inspect those neighbors once and assign a different color to each member.
-      for (uint64_t row : users[column]) {
-        const auto &entries = jacobianMatrixData[first + row];
-        if (!chargeBatchAnalysis(entries.size())) {
-          available = false;
-          break;
-        }
-        for (uint64_t position = 0; position < entries.size(); ++position)
-          if (supported(row, position) && color[entries[position].first] >= 0)
-            forbidden[color[entries[position].first]] = column;
-      }
-      if (!available) break;
-      uint64_t selected = 0;
-      for (uint64_t member : group) {
-        while (selected < colors && forbidden[selected] == static_cast<int64_t>(column)) {
-          if (!chargeBatchAnalysis(1)) {
-            available = false;
-            break;
-          }
-          ++selected;
-        }
-        if (!available) break;
-        color[member] = selected;
-        colors = std::max(colors, ++selected);
-      }
-    }
-    // 中文：独立检查已接受行的颜色不变量；着色错误是内部缺陷，不能当作优化未命中或发布错误计划。
-    // Independently check the accepted row-color invariant; a coloring bug
-    // is not an optimization miss and must not publish an incorrect plan.
-    std::fill(forbidden.begin(), forbidden.end(), -1);
-    for (uint64_t row = 0; row < plan.count && available; ++row) {
-      const auto &entries = jacobianMatrixData[first + row];
-      if (!chargeBatchAnalysis(entries.size())) {
-        available = false;
-        break;
-      }
-      for (uint64_t position = 0; position < entries.size(); ++position) {
-        if (!supported(row, position)) continue;
-        const auto &entry = entries[position];
-        int64_t selected = color[entry.first];
-        if (selected < 0 || static_cast<uint64_t>(selected) >= columns ||
-            forbidden[selected] == static_cast<int64_t>(row))
-          return false;
-        forbidden[selected] = row;
-      }
-    }
-    if (!available || !colors ||
-        !chargeBatchAnalysis(columns, colors * sizeof(std::vector<uint64_t>) +
-                                           2 * columns * sizeof(uint64_t)))
-      continue;
-    plan.colors.resize(colors);
-    for (uint64_t column = 0; column < columns; ++column)
-      if (color[column] >= 0)
-        plan.colors[color[column]].push_back(column);
-    if (!chargeBatchAnalysis(plan.count, colors * sizeof(plan.scatter.front())))
-      continue;
-    plan.scatter.resize(colors);
-    for (uint64_t row = 0; row < plan.count; ++row) {
-      const auto &entries = jacobianMatrixData[first + row];
-      if (!chargeBatchAnalysis(entries.size(),
-              2 * entries.size() * sizeof(std::pair<uint64_t, uint64_t>))) {
-        available = false;
-        break;
-      }
-      for (uint64_t entry = 0; entry < entries.size(); ++entry) {
-        if (supported(row, entry))
-          plan.scatter[color[entries[entry].first]].emplace_back(row, entry);
-        else
-          plan.structuralZeros.emplace_back(row, entry);
-      }
-    }
-    if (!available) {
-      plan.colors.clear();
-      plan.scatter.clear();
-      plan.structuralZeros.clear();
-      continue;
-    }
-    plan.columnColors = std::move(color);
-    plan.offsets.reserve(plan.variables.size());
-    for (Variable variable : plan.variables)
-      plan.offsets.push_back(variableOffsets[variable]);
-    plan.enabled = true;
-    if (marco::runtime::simulation::getOptions().profiling)
-      std::cerr << "[ida-batch-support] equation=" << equation
-                << " predicates=" << (refining ? registered.supports.size() : 0)
-                << " pure_tangent=" << registered.pureTangent
-                << " structural_zeros=" << plan.structuralZeros.size()
-                << " colors=" << colors << " rows=" << plan.count
-                << " remaining_work=" << batchAnalysisWork << "\n";
-    maximumRows = std::max(maximumRows, plan.count);
-    if (refining) {
-      registered.columnColors = std::move(candidate.columnColors);
-      registered.colors = std::move(candidate.colors);
-      registered.scatter = std::move(candidate.scatter);
-      registered.offsets = std::move(candidate.offsets);
-      registered.structuralZeros = std::move(candidate.structuralZeros);
-    }
-  }
-  if (refining) break;
-  if (!maximumRows)
-    return true;
-  if (!chargeBatchAnalysis(1, (columns + 2 * maximumRows) * sizeof(double))) {
-    for (auto &plan : batchJacobianFunctions) {
-      plan.enabled = false;
-      plan.columnColors.clear();
-      plan.colors.clear();
-      plan.scatter.clear();
-      plan.offsets.clear();
-      plan.structuralZeros.clear();
-    }
-    return true;
-  }
-  batchDirection.resize(columns);
-  batchValues.resize(maximumRows);
-  batchBaseline.resize(maximumRows);
-  // 中文：保守计划及必需工作区已经存在，可选 preparation 不适配时不能禁用它们。
-  // Conservative plans and their mandatory workspace already exist. Optional
-  // preparation cannot disable them when it does not fit.
-  if (!prepareBatchPrimalStorage()) return false;
-  }
-  // 中文：标量后备或未认证 V1 方程族可能有可见副作用；此时 preparation 仅限同族的颜色遍历。
-  //       不能仅因时间相同就跨中间回调传递准备结果。
-  // A scalar fallback or uncertified V1 family may have observable effects.
-  // In that case keep preparation local to one family's color sweep, never
-  // transport it across intervening callbacks merely because time is equal.
-  batchPreparedAcrossFamilies =
-      batchJacobianFunctions.size() == getNumOfVectorizedEquations() &&
-      std::all_of(batchJacobianFunctions.begin(), batchJacobianFunctions.end(),
-          [](const auto &plan) { return plan.enabled && plan.pureTangent; });
-  return true;
-}
-
-// 中文：方向 seed 每颜色重置；只有已认证纯 tangent 路径可省零 seed baseline，准备值只属于当前回调。
-// English: Reset direction seeds per color; only certified pure tangent may omit the zero-seed
-// baseline, and prepared values belong to this callback.
-int IDAInstance::evaluateBatchJacobian(Equation equation, double time,
-                                       double alpha) {
-  auto &plan = batchJacobianFunctions[equation];
-  assert(plan.enabled);
-  if (plan.preparedGroup < batchPreparedGroups.size() && !batchPreparedAcrossFamilies) {
-    auto &ready = batchPreparedGroups[plan.preparedGroup].ready;
-    if (marco::runtime::simulation::getOptions().profiling)
-      epochPreparedPrimalValues += std::count(ready.begin(), ready.end(), uint8_t(1));
-    std::fill(ready.begin(), ready.end(), 0);
-  }
-  for (const auto &location : plan.structuralZeros)
-    jacobianMatrixData[equationOffsets[equation] + location.first]
-                      [location.second].second = 0;
-  std::fill(batchDirection.begin(), batchDirection.end(), 0);
-  auto evaluate = [&](double *output, bool baseline) {
-    if (marco::runtime::simulation::getOptions().profiling) {
-      ++epochBatchJacobianCalls;
-      epochBatchJacobianBaselines += baseline;
-    }
-    int result;
-    if (plan.preparedGroup < batchPreparedGroups.size()) {
-      if (!batchPreparedScopeActive || baseline) return -1;
-      auto &group = batchPreparedGroups[plan.preparedGroup];
-      result = plan.preparedFunction(time, alpha, batchDirection.data(),
-          plan.offsets.data(), output, plan.count, group.values.data(),
-          group.ready.data());
-    } else {
-      result = plan.function(time, alpha, batchDirection.data(),
-                             plan.offsets.data(), output, plan.count);
-    }
-    if (result)
-      return result < 0 ? -1 : 1;
-    for (uint64_t row = 0; row < plan.count; ++row)
-      if (!std::isfinite(output[row]))
-        return 1;
-    return 0;
-  };
-  if (!plan.pureTangent)
-    if (int result = evaluate(batchBaseline.data(), true))
-      return result;
-  for (uint64_t color = 0; color < plan.colors.size(); ++color) {
-    for (uint64_t column : plan.colors[color])
-      batchDirection[column] = 1;
-    if (int result = evaluate(batchValues.data(), false))
-      return result;
-    for (const auto &location : plan.scatter[color]) {
-      auto &entry = jacobianMatrixData[equationOffsets[equation] + location.first]
-                                      [location.second];
-      entry.second = plan.pureTangent ? batchValues[location.first]
-          : batchValues[location.first] - batchBaseline[location.first];
-      if (!std::isfinite(entry.second)) return 1;
-    }
-    for (uint64_t column : plan.colors[color])
-      batchDirection[column] = 0;
-  }
-  return 0;
-}
-
 void IDAInstance::addJacobianFunction(Equation equation, Variable variable,
                                       JacobianFunction jacobianFunction,
                                       uint64_t numOfSeeds,
                                       uint64_t *seedSizes) {
+  if (equation < jacobianFunctions.size() &&
+      jacobianFunctions[equation].independentSeeds.count(variable))
+    jacobianRegistrationValid = false;
   invalidateScalarPolynomial(equation);
   invalidateBatchJacobian(equation);
   if (marco::runtime::simulation::getOptions().debug) {
@@ -5313,7 +5207,27 @@ void IDAInstance::addJacobianFunction(Equation equation, Variable variable,
   }
 
   if (jacobianFunctions.size() <= equation) {
-    jacobianFunctions.resize(equation + 1, {});
+    uint64_t count = equation + 1, capacity = 0, bytes = 0;
+    // Precharge a conservative bound on the actual vector growth and moves.
+    // The per-family seed map is stored inline in that existing directory.
+    // 中文：扩展目录先收费，计入真实行载体／增长搬移，不借可选batch额度。
+    if (!count ||
+        (count > jacobianFunctions.capacity() &&
+         (!PreparationAccounting::multiply(jacobianFunctions.capacity(), 2, capacity) ||
+          !PreparationAccounting::multiply(std::max(count, capacity),
+                                           sizeof(JacobianEquationCallbacks), bytes))) ||
+        !chargeRequiredPreparation(count + jacobianFunctions.size(), bytes)) {
+      jacobianRegistrationValid = false;
+      std::cerr << "resource_limit: Jacobian equation directory preparation\n";
+      return;
+    }
+    try {
+      jacobianFunctions.resize(count, {});
+    } catch (const std::exception &) {
+      jacobianRegistrationValid = false;
+      std::cerr << "resource_limit: Jacobian equation directory allocation\n";
+      return;
+    }
   }
 
   if (jacobianFunctions[equation].size() <= variable) {
@@ -5331,18 +5245,26 @@ void IDAInstance::addJacobianFunction(Equation equation, Variable variable,
 }
 
 bool IDAInstance::initialize() {
+  if (outputMode() == OutputMode::Interpolated && forceFullPublication()) {
+    std::cerr << "[IDA] interpolated output conflicts with MARCO_IDA_FULL_PUBLICATION\n";
+    return false;
+  }
   // 中文：初始化顺序是 registration contract、execution layout、IDA vectors/
   // callbacks；任何证书失败都发生在可执行 solver 状态被部分创建之前。
   // English: Initialization orders registration contract, execution layout,
   // and IDA vectors/callbacks so certificate failures occur before a partially
   // executable solver state is exposed.
   assert(!initialized && "The IDA instance has already been initialized");
+  if (!validateJacobianSeedRegistrations())
+    return false;
+  if (!modelEventsRegistrationValid || modelEventsFailed)
+    return false;
 
   if (!scalarPolynomialRegistrationValid) {
     std::cerr << "[IDA] Invalid V1 scalar polynomial registration" << std::endl;
     return false;
   }
-  if (!batchResidualRegistrationValid || !batchJacobianRegistrationValid) {
+  if (!batchResidualRegistrationValid || !jacobianRegistrationValid) {
     std::cerr << "[IDA] Invalid V1 batch callback registration" << std::endl;
     return false;
   }
@@ -5412,6 +5334,7 @@ bool IDAInstance::initialize() {
     return false;
   }
 
+  // 中文：求解向量的长度按活动标量坐标计量。
   // Compute the number of scalar variables.
   scalarVariablesNumber = 0;
 
@@ -5419,6 +5342,7 @@ bool IDAInstance::initialize() {
     scalarVariablesNumber += getVariableFlatSize(var);
   }
 
+  // 中文：展开方程后才可核对标量系统是否为方阵。
   // Compute the number of scalar equations.
   scalarEquationsNumber = 0;
 
@@ -5443,10 +5367,14 @@ bool IDAInstance::initialize() {
     // still depend on time. Initialize them with the existing local solver.
     if (!refreshConstraintComponents(startTime))
       return false;
+    if (modelEvents.isConfigured() &&
+        (!modelEvents.update(startTime) || !modelEvents.initialize(startTime)))
+      return false;
     initialized = true;
-    return true;
+    return saveAcceptedConstraintCheckpoint(startTime);
   }
 
+  // 中文：由实例持有后续向量和求解器共享的上下文。
   // Create the SUNDIALS context.
 #if SUNDIALS_VERSION_MAJOR >= 7
   if (SUNContext_Create(comm, &ctx) != 0) {
@@ -5458,6 +5386,7 @@ bool IDAInstance::initialize() {
   }
 #endif
 
+  // 中文：变量向量使用已核实的标量布局。
   // Create and initialize the variables vector.
 #if SUNDIALS_VERSION_MAJOR >= 6
   variablesVector =
@@ -5474,6 +5403,7 @@ bool IDAInstance::initialize() {
     N_VGetArrayPointer(variablesVector)[i] = 0;
   }
 
+  // 中文：导数向量与变量向量按同一标量位置对应。
   // Create and initialize the derivatives vector.
 #if SUNDIALS_VERSION_MAJOR >= 6
   derivativesVector =
@@ -5490,6 +5420,7 @@ bool IDAInstance::initialize() {
     N_VGetArrayPointer(derivativesVector)[i] = 0;
   }
 
+  // 中文：角色向量决定初值一致化时各坐标可修正的分量。
   // Create and initialize the IDs vector.
 #if SUNDIALS_VERSION_MAJOR >= 6
   idVector =
@@ -5519,6 +5450,7 @@ bool IDAInstance::initialize() {
     }
   }
 
+  // 中文：按坐标保留绝对容差，供后续名义量缩放使用。
   // Create and initialize the tolerances vector.
 #if SUNDIALS_VERSION_MAJOR >= 6
   tolerancesVector =
@@ -5550,6 +5482,7 @@ bool IDAInstance::initialize() {
     }
   }
 
+  // 中文：每个登记方程都必须有残差入口。
   // Check that all the residual functions have been set.
   assert(residualFunctions.size() == getNumOfVectorizedEquations());
 
@@ -5557,6 +5490,7 @@ bool IDAInstance::initialize() {
       residualFunctions.begin(), residualFunctions.end(),
       [](const ResidualFunction &function) { return function != nullptr; }));
 
+  // 中文：缺少访问关系时不能推定结构零，须核验完整的偏导入口。
   // Check if the IDA instance is not informed about the accesses that all
   // the jacobian functions have been set.
   assert(precomputedAccesses ||
@@ -5577,31 +5511,33 @@ bool IDAInstance::initialize() {
                            });
                      }));
 
+  // 中文：物理值读取与写回缺一不可。
   // Check that all the getters and setters have been set.
   assert(
       std::none_of(algebraicAndStateVariablesGetters.begin(),
                    algebraicAndStateVariablesGetters.end(),
-                   [](VariableGetter getter) { return getter == nullptr; }) &&
+                   [](const BoundRead &getter) { return !getter; }) &&
       "Not all the variable getters have been set");
 
   assert(
       std::none_of(algebraicAndStateVariablesSetters.begin(),
                    algebraicAndStateVariablesSetters.end(),
-                   [](VariableSetter setter) { return setter == nullptr; }) &&
+                   [](const BoundWrite &setter) { return !setter; }) &&
       "Not all the variable setters have been set");
 
   assert(
       std::none_of(derivativeVariablesGetters.begin(),
                    derivativeVariablesGetters.end(),
-                   [](VariableGetter getter) { return getter == nullptr; }) &&
+                   [](const BoundRead &getter) { return !getter; }) &&
       "Not all the derivative getters have been set");
 
   assert(
       std::none_of(derivativeVariablesSetters.begin(),
                    derivativeVariablesSetters.end(),
-                   [](VariableSetter setter) { return setter == nullptr; }) &&
+                   [](const BoundWrite &setter) { return !setter; }) &&
       "Not all the derivative setters have been set");
 
+  // 中文：雅可比工作区按标量方程行分配。
   // Reserve the space for data of the jacobian matrix.
   if (marco::runtime::simulation::getOptions().debug) {
     std::cerr << "[IDA] Reserving space for the data of the Jacobian matrix"
@@ -5614,6 +5550,9 @@ bool IDAInstance::initialize() {
   uint64_t reservedScalarEquations = 0;
   uint64_t reservedJacobianColumns = 0;
   auto reservationStart = std::chrono::steady_clock::now();
+  if (!prepareStreamedColors()) return false;
+  auto *stream = structuredFrame && structuredFrame->stream.ready()
+                   ? &structuredFrame->stream : nullptr;
 
   for (Equation eq = 0; eq < numOfVectorizedEquations; ++eq) {
     if (isLocalEquation(eq)) {
@@ -5633,31 +5572,34 @@ bool IDAInstance::initialize() {
 
       uint64_t scalarEquationIndex = equationArrayOffset + equationScalarOffset;
 
+      // 中文：此时只确定潜在非零列，数值零不能用于裁剪结构。
       // Compute the column indexes that may be non-zeros.
       std::vector<JacobianColumn> jacobianColumns =
           computeJacobianColumns(eq, equationIndices.data());
 
       jacobianMatrixData[scalarEquationIndex].resize(jacobianColumns.size());
-      if (eq < batchJacobianFunctions.size() &&
-          batchJacobianFunctions[eq].function && constraintComponents.empty() &&
-          threadPool.getNumOfThreads() == 1) {
-        auto &plan = batchJacobianFunctions[eq];
-        if (!chargeBatchAnalysis(1 + jacobianColumns.size())) {
-          plan.rowMetadataComplete = false;
-        } else {
-          for (uint64_t i = 0; i < jacobianColumns.size(); ++i) {
-            const auto &[variable, indices] = jacobianColumns[i];
-            jacobianMatrixData[scalarEquationIndex][i].first =
-                variableOffsets[variable] +
-                getVariableFlatIndex(variablesDimensions[variable], indices);
-          }
-        }
+      uint32_t word = 0;
+      if (stream && (jacobianColumns.empty() ||
+                     jacobianColumns.size() > structured::Coloring::span))
+        stream->reject();
+      // 中文：列结构属于当前基；重启后必须在任一数值消费者运行前重建。
+      // Structure belongs to this basis layout. RebuildJacobianMatrixStorage
+      // does the same on a restart, before either numerical consumer runs.
+      for (size_t i = 0; i < jacobianColumns.size(); ++i) {
+        const auto &[variable, indices] = jacobianColumns[i];
+        jacobianMatrixData[scalarEquationIndex][i].first = variableOffsets[variable] +
+            getVariableFlatIndex(variablesDimensions[variable], indices);
+        if (stream && stream->ready() &&
+            !stream->insert(jacobianMatrixData[scalarEquationIndex][i].first, word))
+          return false;
       }
+
       ++reservedScalarEquations;
       ++equationScalarEquations;
       reservedJacobianColumns += jacobianColumns.size();
       equationJacobianColumns += jacobianColumns.size();
 
+      // English: Runtime probes report graph construction and solver callback times only when explicitly enabled.
       // 运行时探针只在显式启用时打印，用于区分初始化建图和求解回调耗时。
       if (runtimeProbe && reservedScalarEquations % 1024 == 0) {
         std::cerr << "[ida-runtime-probe] reserve progress scalar_equations="
@@ -5698,14 +5640,13 @@ bool IDAInstance::initialize() {
               << std::endl;
   }
 
+  if (reservedScalarEquations != scalarEquationsNumber) return false;
+  nonZeroValuesNumber = reservedJacobianColumns;
   if (!prepareBatchJacobianPlans()) {
     std::cerr << "[IDA] Invalid V1 batch Jacobian structure or coloring"
               << std::endl;
     return false;
   }
-
-  // Compute the total amount of non-zero values in the Jacobian Matrix.
-  computeNNZ();
 
   if (runtimeProbe) {
     std::cerr << "[ida-runtime-probe] computeNNZ done non_zero_values="
@@ -5714,16 +5655,17 @@ bool IDAInstance::initialize() {
               << std::endl;
   }
 
-  // Compute the workload for each thread.
-  computeThreadChunks();
+  if (!prepareDirectFamilies())
+    return false;
 
   if (runtimeProbe) {
-    std::cerr << "[ida-runtime-probe] computeThreadChunks done chunks="
-              << threadEquationsChunks.size()
+    std::cerr << "[ida-runtime-probe] direct families="
+              << directFamilies.size()
               << " elapsed_ms=" << elapsedMillisecondsSince(initializationStart)
               << std::endl;
   }
 
+  // 中文：首次积分前将模型当前物理值同步到求解向量。
   // Initialize the values of the variables living inside IDA.
   copyVariablesFromMARCO(variablesVector, derivativesVector);
 
@@ -5733,6 +5675,56 @@ bool IDAInstance::initialize() {
   }
 
   // Create and initialize the memory for IDA.
+  // 中文：角色来自完整注册，非“当前导数恰为零”。无C2、无状态、只有
+  // 已知时间事件且有全模型快照时，直接复用稀疏非线性内核。旧程序缺少
+  // 快照、混合DAE、C2及需要数值根定位的系统保持既有后端。
+  // Eligibility comes from complete roles, not a numerically zero derivative.
+  // Existing backends retain mixed DAEs, C2, numerical-root localization and
+  // legacy programs without a complete-model checkpoint descriptor.
+  if (stateVariablesMapping.empty() && constraintComponents.empty() &&
+      modelEvents.hasOnlyKnownTimeRoots() && modelEvents.hasCompleteCheckpoint()) {
+    std::vector<double> nominals(scalarVariablesNumber);
+    std::vector<double> absoluteTolerances(scalarVariablesNumber);
+    for (Variable variable = 0; variable < getNumOfArrayVariables(); ++variable) {
+      const auto &dimensions = variablesDimensions[variable];
+      const uint64_t size = getVariableFlatSize(variable);
+      uint64_t flat = 0;
+      for (auto index = dimensions.indicesBegin(), end = dimensions.indicesEnd();
+           flat < size && index != end; ++index, ++flat) {
+        uint64_t offset = variableOffsets[variable] + flat;
+        auto getter = variable < variableNominalGetters.size()
+                          ? variableNominalGetters[variable] : nullptr;
+        nominals[offset] = getter ? getter(*index)
+            : std::max(1.0, std::abs(N_VGetArrayPointer(variablesVector)[offset]));
+        absoluteTolerances[offset] = N_VGetArrayPointer(tolerancesVector)[offset];
+      }
+    }
+    double tolerance = getOptions().nonlinConvCoefIC *
+        std::min(getOptions().relativeTolerance, getOptions().absoluteTolerance);
+    double maximumStep = kinsol::getOptions().maxNewtonStep;
+    if (maximumStep <= 0)
+      maximumStep = std::max(100.0, 10 * std::sqrt(double(scalarVariablesNumber)));
+    AlgebraicExecution::Kernel::Configuration configuration{
+        scalarVariablesNumber, nonZeroValuesNumber, tolerance, tolerance,
+        maximumStep, true, false};
+    auto algebraic = std::make_unique<AlgebraicExecution>(configuration,
+        [this](double time, N_Vector values, N_Vector residuals) {
+          return residualFunction(time, values, derivativesVector, residuals, this);
+        },
+        [this](double time, N_Vector values, N_Vector residuals, SUNMatrix matrix) {
+          return jacobianMatrix(time, 0, values, derivativesVector, residuals,
+                                matrix, this, nullptr, nullptr, nullptr);
+        }, std::move(nominals), std::move(absoluteTolerances),
+        getOptions().relativeTolerance);
+    fixedTimeExecution = std::make_unique<FixedTimeExecution>();
+    fixedTimeExecution->algebraic = std::move(algebraic);
+    if (!modelEvents.update(startTime) || !modelEvents.initialize(startTime))
+      return false;
+    initialized = true;
+    // Initial trial entry, not a claim of consistent initial values.
+    // 中文：该快照仅为初始化试探回滚点；calcIC成功后才发布一致初值。
+    return saveAcceptedConstraintCheckpoint(startTime);
+  }
 #if SUNDIALS_VERSION_MAJOR >= 6
   idaMemory = IDACreate(ctx);
 #else
@@ -5748,47 +5740,45 @@ bool IDAInstance::initialize() {
     return false;
   }
 
-  if (!idaInit()) {
+  const bool staged = IntegrationKrylov::stageVectors(*this);
+  if ((staged && !createIntegrationLinearSolver()) || !idaInit()) {
     return false;
+  }
+
+  if (hasFixedStatePointContract()) {
+    uint64_t vectorBytes;
+    if (!PreparationAccounting::multiply(scalarVariablesNumber, sizeof(realtype), vectorBytes) ||
+        !chargeRequiredPreparation(scalarVariablesNumber, vectorBytes) ||
+        !chargeRequiredPreparation(1, sizeof(CoupledNewtonConvergence) +
+                                   sizeof(_SUNNonlinearSolverContent_Newton) +
+                                   (fixedTimeExecution ? 0 : sizeof(FixedTimeExecution)))) {
+      std::cerr << "[IDA] Required coupled corrector workspace unavailable\n";
+      return false;
+    }
+    if (!fixedTimeExecution)
+      fixedTimeExecution = std::make_unique<FixedTimeExecution>();
+    fixedTimeExecution->integrationCorrector = std::make_unique<CoupledNewtonConvergence>();
+    if (!fixedTimeExecution->integrationCorrector->attach(idaMemory, variablesVector)) {
+      std::cerr << "[IDA] Could not attach coupled Newton convergence test\n";
+      return false;
+    }
   }
 
   if (!idaSVTolerances()) {
     return false;
   }
 
-  // Create sparse SUNMatrix for use in linear solver.
-#if SUNDIALS_VERSION_MAJOR >= 6
-  sparseMatrix = SUNSparseMatrix(
-      static_cast<sunindextype>(scalarEquationsNumber),
-      static_cast<sunindextype>(scalarEquationsNumber),
-      static_cast<sunindextype>(nonZeroValuesNumber), CSR_MAT, ctx);
-#else
-  sparseMatrix =
-      SUNSparseMatrix(static_cast<sunindextype>(scalarEquationsNumber),
-                      static_cast<sunindextype>(scalarEquationsNumber),
-                      static_cast<sunindextype>(nonZeroValuesNumber), CSR_MAT);
-#endif
-
-  if (!checkAllocation(static_cast<void *>(sparseMatrix), "SUNSparseMatrix")) {
+  if (!staged && !createIntegrationLinearSolver()) {
     return false;
   }
 
-  // Create and attach a KLU SUNLinearSolver object.
-#if SUNDIALS_VERSION_MAJOR >= 6
-  linearSolver = SUNLinSol_KLU(variablesVector, sparseMatrix, ctx);
-#else
-  linearSolver = SUNLinSol_KLU(variablesVector, sparseMatrix);
-#endif
-
-  if (!checkAllocation(static_cast<void *>(linearSolver), "SUNLinSol_KLU")) {
+  // The iterative preconditioner borrows user_data at solver attachment.
+  // SUNDIALS 的预条件在挂接时绑定实例，顺序与重建时一致。
+  if (!idaSetUserData() || !idaSetLinearSolver()) {
     return false;
   }
 
-  if (!idaSetLinearSolver()) {
-    return false;
-  }
-
-  if (!idaSetUserData() || !idaSetMaxNumSteps() || !idaSetInitialStepSize() ||
+  if (!idaSetMaxNumSteps() || !idaSetInitialStepSize() ||
       !idaSetMinStepSize() || !idaSetMaxStepSize() ||
       !idaSetMaxErrTestFails() || !idaSetSuppressAlg() || !idaSetId() ||
       !idaSetJacobianFunction() || !idaSetMaxNonlinIters() ||
@@ -5799,6 +5789,11 @@ bool IDAInstance::initialize() {
     return false;
   }
 
+  if (modelEvents.isConfigured() &&
+      (!modelEvents.update(startTime) || !modelEvents.initialize(startTime)))
+    return false;
+  if (!setModelEventRoots())
+    return false;
   initialized = true;
 
   if (marco::runtime::simulation::getOptions().debug) {
@@ -5814,6 +5809,8 @@ bool IDAInstance::initialize() {
 }
 
 bool IDAInstance::calcIC() {
+  if (modelEventsFailed || !modelEventsRegistrationValid)
+    return false;
   if (!validateBatchRegistration()) return false;
   if (!scalarPolynomialRegistrationValid) {
     std::cerr << "[IDA] Invalid or stale V1 scalar polynomial registration\n";
@@ -5825,15 +5822,37 @@ bool IDAInstance::calcIC() {
     }
   }
 
+  if (!DeviceExecutionBackend::admit(*this)) return false;
   if (getNumOfScalarEquations() == 0) {
+    // 中文：外层系统为空时无需调用 IDA。
     // IDA has nothing to solve
-    return true;
+    return !modelEvents.isConfigured() || performModelEvents(startTime, {});
+  }
+  if (getAlgebraicExecution()) {
+    if (!solveAlgebraicAt(startTime) || !saveAcceptedConstraintCheckpoint(startTime))
+      return false;
+    return performModelEvents(startTime, {});
   }
 
+  // 中文：IDACalcIC的tout1仅给一致化的时间尺度，不推进物理时间。
+  // 零时域仍须求出初始代数值和导数，不能把零尺度交给线搜索。
+  // IDACalcIC's tout1 supplies a consistency time scale, not a physical
+  // advance. An empty output interval still needs consistent algebraics and
+  // derivatives; do not give the line search a zero scale. Nonempty runs
+  // retain their existing scale and all state/ownership contracts.
+  double initializationInterval = endTime - startTime;
+  if (initializationInterval == 0)
+    initializationInterval = std::max(1.0, std::abs(startTime));
   realtype firstOutTime = startTime +
-      (endTime - startTime) / getOptions().timeScalingFactorInit;
-  if (endTime > startTime && firstOutTime == startTime)
-    firstOutTime = std::nextafter(startTime, endTime);
+      initializationInterval / getOptions().timeScalingFactorInit;
+  if (firstOutTime == startTime)
+    firstOutTime = std::nextafter(startTime,
+                                 std::numeric_limits<double>::infinity());
+  if (!std::isfinite(firstOutTime) || firstOutTime <= startTime) {
+    std::cerr << "[IDA] unsupported: no representable positive initialization "
+                 "time scale at the requested start time\n";
+    return false;
+  }
 
   const bool runtimeProbe = isRuntimeIDAProbeEnabled();
   auto calcICStart = std::chrono::steady_clock::now();
@@ -5844,7 +5863,8 @@ bool IDAInstance::calcIC() {
   }
 
   IDA_PROFILER_IC_START
-  auto calcICRetVal = IDACalcIC(idaMemory, IDA_YA_YDP_INIT, firstOutTime);
+  const auto calcICRetVal = AugmentedLinearSolver::initial(
+      *this, firstOutTime, !runtimeProbe && !isStage6GRuntimeProbeEnabled());
   IDA_PROFILER_IC_STOP
 
   if (runtimeProbe) {
@@ -5854,6 +5874,11 @@ bool IDAInstance::calcIC() {
   }
 
   if (calcICRetVal != IDA_SUCCESS) {
+    if (pendingBasisSwitch && !acceptedConstraintCheckpoint.valid)
+      std::cerr << "[IDA] unsupported initial chart transition: the current local "
+                   "Jacobian failed its health check before the first accepted "
+                   "checkpoint. No validated starting basis is available for switch "
+                << pendingBasisSwitch->scope.id << ".\n";
     if (calcICRetVal == IDALS_MEM_NULL) {
       std::cerr << "IDACalcIC - The ida_mem pointer is NULL" << std::endl;
     } else if (calcICRetVal == IDA_NO_MALLOC) {
@@ -5936,8 +5961,13 @@ bool IDAInstance::calcIC() {
   if (!refreshConstraintComponents(startTime)) {
     return false;
   }
-  saveAcceptedConstraintCheckpoint(startTime);
-  return true;
+  if (!installAlgebraicPredictor(startTime))
+    return false;
+  if (!saveAcceptedConstraintCheckpoint(startTime))
+    return false;
+  if (modelEvents.isConfigured() && !performModelEvents(startTime, {})) return false;
+  return makePublishedPointConsistent(startTime) &&
+         DeviceExecutionBackend::prepare(*this);
 }
 
 bool IDAInstance::recordConstraintProbeSample(const char *sampleKind,
@@ -6196,6 +6226,7 @@ bool IDAInstance::recordConstraintProbeSample(const char *sampleKind,
 
     ConstraintConditionEstimate condition;
     bool conditionFromExecutionCertificate = false;
+    bool chartApplicable = true;
     double localClosureCondition = 0;
     double responseAmplification = 0;
     for (const auto &execution : constraintComponentExecutions) {
@@ -6203,10 +6234,18 @@ bool IDAInstance::recordConstraintProbeSample(const char *sampleKind,
         continue;
       }
       condition = execution->lastHealthCertificate.chart;
+      chartApplicable = execution->hasCoordinateChart;
       localClosureCondition =
           execution->lastHealthCertificate.localClosure.oneNormCondition;
       responseAmplification =
           execution->lastHealthCertificate.responseAmplification;
+      if (execution->reconstruction) {
+        const auto &health=execution->reconstruction->health;
+        condition=health.originalChart;
+        localClosureCondition=health.originalSensitivityAvailable?
+            health.originalSensitivity.oneNormCondition:std::numeric_limits<double>::infinity();
+        responseAmplification=health.originalResponseAmplification;
+      }
       conditionFromExecutionCertificate = true;
       break;
     }
@@ -6321,6 +6360,7 @@ bool IDAInstance::recordConstraintProbeSample(const char *sampleKind,
                 << " suppress_source="
                 << effectiveSuppressAlgebraicErrorTestSource
                 << " condition_rows=" << conditionRows.size()
+                << " chart_applicable=" << chartApplicable
                 << " condition_columns=" << dependentColumns.size()
                 << " condition_rank=" << condition.rank
                 << " condition_min_pivot=" << condition.minimumPivot
@@ -6406,6 +6446,7 @@ void IDAInstance::printConstraintExecutionStatistics(const char *prefix) const {
     }
     std::cerr
               << " local_scalars=" << execution->localScalars
+              << " chart_applicable=" << execution->hasCoordinateChart
               << " local_solve_attempts=" << execution->localSolveAttempts
               << " local_solve_successes=" << execution->localSolveSuccesses
               << " local_solve_recoverable_failures="
@@ -6460,18 +6501,17 @@ void IDAInstance::printConstraintExecutionStatistics(const char *prefix) const {
               << execution->solver->getAnchorNominalScalars()
               << " jzz_rows=" << execution->localScalars
               << " gs_columns=" << execution->outerCouplingColumns.size()
-              << " rz_equation_blocks=" << execution->outerEquations.size()
-              << " schur_factorizations="
-              << execution->schurFactorizations
-              << " schur_rhs_solves=" << execution->schurRightHandSides
-              << " schur_scalar_jacobian_calls="
-              << execution->schurScalarJacobianCalls
-              << " schur_fill_entries=" << execution->schurFillEntries
-              << std::endl;
+              << " rz_equation_blocks=" << execution->outerResidualConsumers.size();
+    execution->reportSchur(std::cerr);
+    std::cerr << std::endl;
   }
 }
 
 bool IDAInstance::step() {
+  if (!jacobianRegistrationValid)
+    return false;
+  if (modelEventsFailed || !modelEventsRegistrationValid)
+    return false;
   if (!validateBatchRegistration()) return false;
   if (!scalarPolynomialRegistrationValid) {
     std::cerr << "[IDA] Invalid or stale V1 scalar polynomial registration\n";
@@ -6491,6 +6531,19 @@ bool IDAInstance::step() {
   if (currentTime >= endTime)
     return true;
 
+  if (!continuousEventSideEntered && modelEvents.isConfigured()) {
+    // 中文：初始化按字面相等处理；进入连续区间前须在精确边界消费时间根，非零起点也一样。
+    // Initialization uses literal equality. Entering the continuous interval
+    // consumes an affine time root at its exact boundary, including nonzero
+    // start times, before any integration or algebraic output evaluation.
+    auto directions = modelEvents.timeDirections(currentTime);
+    if (std::any_of(directions.begin(), directions.end(),
+                    [](int direction) { return direction != 0; }) &&
+        (!captureModelEventEntry(currentTime) || !performModelEvents(currentTime, directions)))
+      return false;
+    continuousEventSideEntered = true;
+  }
+
   // 中文：输出网格始终锚定原始起始时间，跨 IDAReInit 也不重设；只截断最后一次输出请求。
   //       内部自适应步进及既有 accepted-checkpoint/插值协议保持不变。
   // The output grid is anchored at the original start time, including across
@@ -6504,15 +6557,30 @@ bool IDAInstance::step() {
     return false;
   }
 
-  if (getNumOfScalarEquations() == 0) {
+  if (fixedTimeExecution && fixedTimeExecution->device)
+    return DeviceExecutionBackend::advance(*this, tout);
+
+  if (getNumOfScalarEquations() == 0 || getAlgebraicExecution()) {
     // 中文：虽没有外层积分步，接受每个输出时间前仍必须重新计算局部代数约束。
     // There is no outer integration step, but local algebraic constraints
     // must be reevaluated at each output time before that time is accepted.
-    if (!refreshConstraintComponents(tout))
+    if (modelEvents.isConfigured()) {
+      for (double event = modelEvents.nextTime(currentTime, tout); std::isfinite(event);
+           event = modelEvents.nextTime(currentTime, tout)) {
+        if (!captureModelEventEntry(event))
+          return false;
+        if (!performModelEvents(event, modelEvents.timeDirections(event)))
+          return false;
+      }
+    }
+    if ((getAlgebraicExecution() && !solveAlgebraicAt(tout)) ||
+        !refreshConstraintComponents(tout))
+      return false;
+    if (modelEvents.isConfigured() && !modelEvents.update(tout))
       return false;
     currentTime = tout;
     ++stepsNumber;
-    return true;
+    return saveAcceptedConstraintCheckpoint(tout);
   }
 
   // Execute one step.
@@ -6527,11 +6595,12 @@ bool IDAInstance::step() {
   // Local to this call: this is a control-flow fact, not a cache keyed by
   // time or model address. Every new step/trial/epoch starts unqualified.
   bool outputClosureCurrent = false;
+  bool deferLocal = false;
   bool constraintProbe = isStage6GRuntimeProbeEnabled() &&
                          !constraintComponents.empty();
   bool stateSetStepping =
       !constraintStateSets.empty() || !constraintExecutionEpochs.empty();
-  if (!constraintProbe && !stateSetStepping) {
+  if (!constraintProbe && !stateSetStepping && !modelEvents.isConfigured()) {
     if (marco::runtime::simulation::getOptions().profiling)
       ++epochSolveCalls;
     solveRetVal = IDASolve(idaMemory, tout, &currentTime, variablesVector,
@@ -6539,22 +6608,65 @@ bool IDAInstance::step() {
   } else {
     realtype internalTime =
         constraintProbeInternalTime.value_or(currentTime);
-    std::vector<std::pair<JacobianColumn, double>> outputLocalWarmStart;
-    while (internalTime < tout) {
-      realtype previousTime = internalTime;
-      outputLocalWarmStart.clear();
-      for (const auto &execution : constraintComponentExecutions) {
-        for (const JacobianColumn &column : execution->localScalarColumns) {
-          outputLocalWarmStart.emplace_back(
-              column,
-              algebraicAndStateVariablesGetters[column.first](
-                  column.second.data()));
-        }
+    // 中文：同一布局按列序复用热启动值；跨事件迁移到新布局时才需要坐标键。
+    // Stable steps reuse the ordered column layout. Only an event can
+    // transport these warm values to a different layout and needs keys.
+    std::vector<double> outputLocalWarmStart;
+    std::vector<std::pair<JacobianColumn, double>> eventWarmStart;
+    if (pendingModelEvent) {
+      eventWarmStart = pendingModelEvent->outputWarmStart;
+      if (pendingModelEvent->time <= tout) {
+        if (!restoreAcceptedConstraintCheckpoint())
+          return false;
+        internalTime = pendingModelEvent->time;
+        if (!performModelEvents(internalTime, pendingModelEvent->crossings))
+          return false;
+        pendingModelEvent.reset();
       }
+    }
+    if (!pendingModelEvent && internalTime <= tout && fixedTimeExecution &&
+        fixedTimeExecution->dense.observed) {
+      if (internalTime != acceptedConstraintCheckpoint.time ||
+          !loadConstraintValues(acceptedConstraintCheckpoint))
+        return false;
+      fixedTimeExecution->dense.observed = false;
+    }
+    while (internalTime < tout) {
+      const realtype previousTime = internalTime;
+      const bool chartStart = fixedTimeExecution && !constraintProbe &&
+          !constraintExecutionEpochs.empty() && modelEvents.size()==0 &&
+          outputMode()==OutputMode::Interpolated && !forceFullPublication() &&
+          acceptedConstraintCheckpoint.valid && acceptedConstraintCheckpoint.time==previousTime;
+      const auto startingBasis=basisEpoch;
+      if (fixedTimeExecution) fixedTimeExecution->dense.advance(previousTime, basisEpoch);
+      eventWarmStart.clear();
+      outputLocalWarmStart.clear();
+      for (const auto &execution : constraintComponentExecutions)
+        for (const JacobianColumn &column : execution->localScalarColumns)
+          outputLocalWarmStart.push_back(
+              algebraicAndStateVariablesGetters[column.first](column.second.data()));
       if (marco::runtime::simulation::getOptions().profiling)
         ++epochSolveCalls;
-      solveRetVal = IDASolve(idaMemory, tout, &internalTime, variablesVector,
+      if (modelEvents.isConfigured()) {
+        // 中文：输出点只观测轨迹。允许向更远目标积分，可避免重启后为邻近输出点请求不可表示的极短步。
+        // Output is an observation, not a physical stop. Advancing toward a
+        // distant integration goal permits dense output immediately after a
+        // restart without requesting an unrepresentably short IDA step.
+        double stop = std::min(endTime, modelEvents.nextTime(internalTime, endTime));
+        if (IDASetStopTime(idaMemory, stop) != IDA_SUCCESS)
+          return false;
+      }
+      const realtype integrationGoal = modelEvents.isConfigured() ? endTime : tout;
+      long acceptedStepsBefore = 0;
+      if (IDAGetNumSteps(idaMemory, &acceptedStepsBefore) != IDA_SUCCESS)
+        return false;
+      if (fixedTimeExecution) {
+        fixedTimeExecution->inLinearStep = !constraintProbe && !isRuntimeIDAProbeEnabled();
+        fixedTimeExecution->linearStepStart = previousTime;
+      }
+      solveRetVal = IDASolve(idaMemory, integrationGoal, &internalTime, variablesVector,
                              derivativesVector, IDA_ONE_STEP);
+      if (fixedTimeExecution) fixedTimeExecution->inLinearStep = false;
       if (solveRetVal != IDA_SUCCESS && solveRetVal != IDA_TSTOP_RETURN &&
           solveRetVal != IDA_ROOT_RETURN) {
         if (pendingBasisSwitch && performPendingBasisSwitch()) {
@@ -6583,7 +6695,44 @@ bool IDAInstance::step() {
         return false;
       }
       copyVariablesIntoMARCO(variablesVector, derivativesVector);
-      if (!refreshConstraintComponents(internalTime)) {
+      if (modelEvents.isConfigured() &&
+          (solveRetVal == IDA_ROOT_RETURN || solveRetVal == IDA_TSTOP_RETURN)) {
+        std::vector<int> crossings(modelEvents.size());
+        if (solveRetVal == IDA_ROOT_RETURN &&
+            IDAGetRootInfo(idaMemory, crossings.data()) != IDA_SUCCESS)
+          return false;
+        auto timed = modelEvents.timeDirections(internalTime);
+        for (size_t i = 0; i < crossings.size(); ++i)
+          if (timed[i])
+            crossings[i] = timed[i];
+        size_t pos = 0;
+        for (const auto &execution : constraintComponentExecutions)
+          for (const auto &column : execution->localScalarColumns)
+            eventWarmStart.emplace_back(column, outputLocalWarmStart.at(pos++));
+        outputLocalWarmStart.clear();
+        if (!captureModelEventEntry(internalTime))
+          return false;
+        if (internalTime > tout) {
+          // 中文：在原输出网格到达根之前保留旧关系侧与旧基，不能合并浮点相邻的时刻。
+          // Retain the old relation/basis configuration until the original
+          // output grid reaches the actual root. Never merge adjacent times.
+          if (!constraintProbe && !bindOutputStep(previousTime, internalTime)) return false;
+          pendingModelEvent = PendingModelEvent{
+              internalTime, std::move(crossings), std::move(eventWarmStart)};
+          solveRetVal = IDA_SUCCESS;
+          break;
+        }
+        currentTime = internalTime;
+        if (!performModelEvents(internalTime, crossings))
+          return false;
+        solveRetVal = IDA_SUCCESS;
+        if (internalTime >= tout)
+          break;
+        continue;
+      }
+      auto refreshReturned=[&]() {return refreshConstraintComponents(internalTime);};
+      if (!(fixedTimeExecution ? fixedTimeExecution->atReturnedExterior(refreshReturned)
+                               : refreshReturned())) {
         if (pendingBasisSwitch && performPendingBasisSwitch()) {
           internalTime = currentTime;
           solveRetVal = IDA_SUCCESS;
@@ -6591,23 +6740,52 @@ bool IDAInstance::step() {
         }
         return false;
       }
-      saveAcceptedConstraintCheckpoint(internalTime);
+      if (modelEvents.isConfigured() && !modelEvents.update(internalTime))
+        return false;
+      if (!saveAcceptedConstraintCheckpoint(internalTime))
+        return false;
+      if (!constraintProbe && !bindOutputStep(previousTime, internalTime)) return false;
+      if (chartStart && startingBasis==basisEpoch && fixedTimeExecution->dense.localChart)
+        fixedTimeExecution->dense.prior=outputLocalWarmStart;
       if (constraintProbe &&
           !recordConstraintProbeSample("accepted", internalTime,
                                        variablesVector,
                                        derivativesVector)) {
         return false;
       }
-      if (internalTime <= previousTime || solveRetVal == IDA_TSTOP_RETURN ||
-          solveRetVal == IDA_ROOT_RETURN) {
+      if (internalTime <= previousTime) {
+        // 中文：相差一个浮点间距的重启后，首步可能舍入至原时刻；保持输出请求，并检查步数确实增长。
+        // An accepted first step after a one-ULP-separated restart can round
+        // to the same returned double. It is internal progress, not an output
+        // point. Keep the original request and require public IDA step progress.
+        long acceptedStepsAfter = 0;
+        if (internalTime < previousTime ||
+            IDAGetNumSteps(idaMemory, &acceptedStepsAfter) != IDA_SUCCESS ||
+            acceptedStepsAfter <= acceptedStepsBefore || !chargeRequiredControl(1)) {
+          std::cerr << "[IDA] no representable time/accepted-step progress toward output="
+                    << std::setprecision(17) << tout << '\n';
+          return false;
+        }
+        continue;
+      }
+      if (solveRetVal == IDA_TSTOP_RETURN || solveRetVal == IDA_ROOT_RETURN) {
         break;
       }
     }
 
     constraintProbeInternalTime = internalTime;
     if (solveRetVal == IDA_SUCCESS && internalTime >= tout) {
-      if (IDAGetDky(idaMemory, tout, 0, variablesVector) != IDA_SUCCESS ||
-          IDAGetDky(idaMemory, tout, 1, derivativesVector) != IDA_SUCCESS) {
+      long acceptedSteps = 0;
+      if (IDAGetNumSteps(idaMemory, &acceptedSteps) != IDA_SUCCESS)
+        return false;
+      // 中文：即使内部时刻等于输出时刻，公开向量仍可能是前次插值；仅刚重启且无历史时可直接使用事件向量。
+      // The public vectors may still contain the PREVIOUS output interpolant
+      // even when the saved internal time equals this output exactly. Reload
+      // from IDA history at equality as well. Only a just-reinitialized solver
+      // with no history uses its already consistent event vectors directly.
+      if ((internalTime != tout || acceptedSteps != 0) &&
+          (IDAGetDky(idaMemory, tout, 0, variablesVector) != IDA_SUCCESS ||
+           IDAGetDky(idaMemory, tout, 1, derivativesVector) != IDA_SUCCESS)) {
         std::cerr << "[stage6g-runtime-probe] error=output_interpolation_failed"
                   << " output_time=" << tout
                   << " internal_time=" << internalTime << std::endl;
@@ -6622,12 +6800,22 @@ bool IDAInstance::step() {
       // shared arrays. Probe sampling also evaluates residuals, but the
       // mathematical output contract must not depend on diagnostics.
       copyVariablesIntoMARCO(variablesVector, derivativesVector);
-      for (const auto &[column, value] : outputLocalWarmStart) {
-        algebraicAndStateVariablesSetters[column.first](
-            value, column.second.data());
+      if (!outputLocalWarmStart.empty()) {
+        size_t pos = 0;
+        for (const auto &execution : constraintComponentExecutions)
+          for (const auto &column : execution->localScalarColumns)
+            algebraicAndStateVariablesSetters[column.first](
+                outputLocalWarmStart.at(pos++), column.second.data());
       }
-      if (!refreshConstraintComponents(currentTime)) {
-        return false;
+      for (const auto &[column, value] : eventWarmStart)
+        algebraicAndStateVariablesSetters[column.first](value, column.second.data());
+      deferLocal = !constraintProbe && canDeferLocalRecovery(currentTime);
+      if (!deferLocal) {
+        // 中文：普通发表会覆盖步端分解，同一积分步内也须使其失效。
+        // Any normal publication (including the first after a reset)
+        // overwrites the endpoint factors, even inside the same IDA step.
+        if (fixedTimeExecution) fixedTimeExecution->dense.reset();
+        if (!refreshConstraintComponents(currentTime)) return false;
       }
       // 中文：从此处到公共尾部，除再次写入相同插值外层向量外，没有求解或模型修改。
       //       probe 可以执行回调，因此启用 probe 时特意保留原刷新。
@@ -6649,6 +6837,12 @@ bool IDAInstance::step() {
   IDA_PROFILER_STEP_STOP
 
   if (solveRetVal != IDA_SUCCESS) {
+    if (modelEvents.isConfigured()) {
+      bool restored = restoreAcceptedConstraintCheckpoint();
+      modelEventsFailed = !restored;
+      std::cerr << "[IDA] event model solve failed restored=" << restored << std::endl;
+      return false;
+    }
     if (expectedConstraintFailure) {
       return false;
     }
@@ -6721,14 +6915,39 @@ bool IDAInstance::step() {
     return false;
   }
 
-  return true;
+  if (constraintComponents.empty() && constraintExecutionEpochs.empty() &&
+      constraintComponentExecutions.empty() && fixedTimeExecution &&
+      fixedTimeExecution->publication && fixedTimeExecution->publication->coversRatesOnly()) {
+    return prepareFixedStatePoint(currentTime, FixedPointPurpose::StableRateOutput);
+  }
+  if (deferLocal) {
+    auto &step = fixedTimeExecution->dense;
+    struct End {
+      DenseOutputStep &step;
+      ~End() { step.preparing = false; }
+    } end{step};
+    if (outputMode() == OutputMode::Interpolated && step.brackets(currentTime)) {
+      if (!observeInterior(currentTime)) {
+        const bool restored = restoreAcceptedConstraintCheckpoint();
+        modelEventsFailed |= !restored;
+        std::cerr << "[IDA] invalid interior observation restored=" << restored << '\n';
+        return false;
+      }
+    } else {
+      step.preparing = true;
+      if (!makePublishedPointConsistent(currentTime)) return false;
+    }
+    step.observed = true;
+    return true;
+  }
+  return makePublishedPointConsistent(currentTime);
 }
 
 realtype IDAInstance::getCurrentTime() const { return currentTime; }
 
 int IDAInstance::residualFunction(realtype time, N_Vector variables,
                                   N_Vector derivatives, N_Vector residuals,
-                                  void *userData) {
+                                  void *userData) try {
   IDA_PROFILER_RESIDUALS_CALL_COUNTER_INCREMENT
   static std::atomic<uint64_t> residualCallCounter{0};
   const bool runtimeProbe = isRuntimeIDAProbeEnabled();
@@ -6756,70 +6975,81 @@ int IDAInstance::residualFunction(realtype time, N_Vector variables,
   if (localSolveResult != 0) {
     return localSolveResult < 0 ? -1 : 1;
   }
+  if (instance->modelEvents.isConfigured() && !instance->modelEvents.update(time))
+    return -1;
 
-  // For every vectorized equation, set the residual values of the variables
-  // it writes into.
+  DirectTraversal rowValues(*instance, time);
   IDA_PROFILER_RESIDUALS_START
 
-  // 中文：保持既有多 worker 和 C2 执行契约；串行时首行计算整个认证范围，后续行仅维持原遍历计数。
-  //       结果不跨系统回调保留，批量失败也不能回到部分更新后的标量执行。
-  // Preserve the existing multi-worker and C2 execution contracts. In the
-  // serial case the first row evaluates the entire certified range; later
-  // rows only account for the original traversal. No result survives this
-  // system callback, and a failed batch never falls back to scalar execution.
-  const bool useBatch = instance->threadPool.getNumOfThreads() == 1 &&
-                        instance->constraintComponents.empty();
+  // C2 is already restored. An admitted whole family produces its own
+  // complete range once. A partially written failure never retries scalars.
+  // C2 已闭合。整族回调只执行一次，失败不重试部分写过的标量行。
   int batchStatus = 0;
+  std::atomic<int> algebraicCallbackStatus{0};
 
-  instance->equationsParallelIteration(
-      EquationsParallelIterationKind::Residuals,
+  instance->visitDirectFamilies(
+      EquationsParallelIterationKind::Residuals, false, time, 0, rval, batchStatus,
       [&](Equation eq, const std::vector<int64_t> &equationIndices,
-          const JacobianSeedsMap &jacobianSeedsMap) {
+          const DirectSeeds &, bool whole) {
         assert(equationIndices.size() == instance->getEquationRank(eq));
+        rowValues.selectEquation(eq);
 
         uint64_t equationArrayOffset = instance->equationOffsets[eq];
 
-        uint64_t equationScalarOffset =
-            getEquationFlatIndex(equationIndices, instance->equationRanges[eq]);
-
-        uint64_t offset = equationArrayOffset + equationScalarOffset;
-
-        if (useBatch && eq < instance->batchResidualFunctions.size()) {
-          const auto &batch = instance->batchResidualFunctions[eq];
-          if (batch.function) {
-            if (batchStatus || equationScalarOffset != 0)
-              return;
-            if (marco::runtime::simulation::getOptions().profiling)
-              ++instance->epochBatchResidualCalls;
-            batchStatus = batch.function(time, rval + equationArrayOffset,
-                                         batch.count);
-            if (!batchStatus) {
-              for (uint64_t i = 0; i < batch.count; ++i)
-                if (!std::isfinite(rval[equationArrayOffset + i])) {
-                  batchStatus = 1;
-                  break;
-                }
-            }
-            return;
-          }
-        }
         if (batchStatus)
           return;
+        if (whole) {
+          const auto &batch = instance->batchResidualFunctions[eq];
+          if (marco::runtime::simulation::getOptions().profiling)
+            ++instance->epochBatchResidualCalls;
+          auto invoke = [&] {
+            return batch.function(time, rval + equationArrayOffset, batch.count);
+          };
+          batchStatus = instance->fixedTimeTrialActive()
+              ? AlgebraicExecution::invokeCallback(invoke) : invoke();
+          if (!batchStatus)
+            for (uint64_t i = 0; i < batch.count; ++i)
+              if (!std::isfinite(rval[equationArrayOffset + i])) {
+                batchStatus = 1;
+                break;
+              }
+          return;
+        }
+
+        uint64_t offset = equationArrayOffset +
+            getEquationFlatIndex(equationIndices, instance->equationRanges[eq]);
 
         auto residualFn = instance->residualFunctions[eq];
         auto *eqIndicesPtr = equationIndices.data();
 
         if (marco::runtime::simulation::getOptions().profiling)
           ++instance->epochScalarResidualCalls;
-        auto residualFunctionResult = residualFn(time, eqIndicesPtr);
+        double residualFunctionResult = 0;
+        if (instance->fixedTimeTrialActive()) {
+          int status = AlgebraicExecution::invokeCallback([&] {
+            residualFunctionResult = residualFn(time, eqIndicesPtr);
+            return std::isfinite(residualFunctionResult) ? 0 : 1;
+          });
+          if (status) {
+            if (status < 0) algebraicCallbackStatus.store(-1);
+            else { int expected = 0; algebraicCallbackStatus.compare_exchange_strong(expected, 1); }
+            return;
+          }
+        } else {
+          residualFunctionResult = residualFn(time, eqIndicesPtr);
+        }
         *(rval + offset) = residualFunctionResult;
       });
 
   IDA_PROFILER_RESIDUALS_STOP
 
+  if (int status = algebraicCallbackStatus.load())
+    return status;
+
   if (batchStatus)
     return batchStatus < 0 ? -1 : 1;
 
+  rowValues.finish();
   if (runtimeProbe) {
     std::cerr << "[ida-runtime-probe] residual done call=" << residualCall
               << " elapsed_ms=" << elapsedMillisecondsSince(residualStart)
@@ -6837,6 +7067,14 @@ int IDAInstance::residualFunction(realtype time, N_Vector variables,
   }
 
   return IDA_SUCCESS;
+} catch (...) {
+  // 中文：所有 worker 已完成，向 SUNDIALS 返回致命状态；恢复在外层事务，
+  // 不能在回调中重入 IDA 或使异常穿越 C 栈。
+  // Workers have joined. Return a fatal status to SUNDIALS; the outer
+  // transaction restores state, without reentering IDA from its callback.
+  static_cast<IDAInstance *>(userData)->expectedConstraintFailure = true;
+  std::cerr << "[IDA] residual callback exception\n";
+  return -1;
 }
 
 int IDAInstance::jacobianMatrix(realtype time, realtype alpha,
@@ -6844,6 +7082,18 @@ int IDAInstance::jacobianMatrix(realtype time, realtype alpha,
                                 N_Vector residuals, SUNMatrix jacobianMatrix,
                                 void *userData, N_Vector tempv1,
                                 N_Vector tempv2, N_Vector tempv3) {
+  const int status = assembleJacobian(JacobianPurpose::Integration, time, alpha, variables,
+                                      derivatives, residuals, jacobianMatrix, userData);
+  auto &instance = *static_cast<IDAInstance *>(userData);
+  if (status == 0 && instance.fixedTimeExecution &&
+      instance.fixedTimeExecution->integrationCorrector)
+    instance.fixedTimeExecution->integrationCorrector->noteIntegrationJacobian();
+  return status;
+}
+
+int IDAInstance::assembleJacobian(JacobianPurpose purpose,
+    realtype time, realtype alpha, N_Vector variables, N_Vector derivatives,
+    N_Vector residuals, SUNMatrix jacobianMatrix, void *userData) try {
   IDA_PROFILER_PARTIAL_DERIVATIVES_CALL_COUNTER_INCREMENT
   static std::atomic<uint64_t> jacobianCallCounter{0};
   const bool runtimeProbe = isRuntimeIDAProbeEnabled();
@@ -6856,7 +7106,6 @@ int IDAInstance::jacobianMatrix(realtype time, realtype alpha,
               << " time=" << time << " alpha=" << alpha << std::endl;
   }
 
-  realtype *jacobian = SUNSparseMatrix_Data(jacobianMatrix);
   auto *instance = static_cast<IDAInstance *>(userData);
   if (!instance->validateBatchRegistration()) return -1;
   // 中文：数值不能跨该作用域存活；同实例重入在写模型状态前拒绝，不同实例各有独立工作区。
@@ -6893,50 +7142,80 @@ int IDAInstance::jacobianMatrix(realtype time, realtype alpha,
   if (localSolveResult != 0) {
     return localSolveResult < 0 ? -1 : 1;
   }
+  if (instance->modelEvents.isConfigured() && !instance->modelEvents.update(time))
+    return -1;
 
+  // 中文：向量方程的每个有效坐标对应雅可比中的一个标量行。
   // For every vectorized equation, compute its row within the Jacobian
   // matrix.
   IDA_PROFILER_PARTIAL_DERIVATIVES_START
 
+  FixedStatePointExecution *point = nullptr;
+  if (purpose == JacobianPurpose::FixedStatePoint &&
+      instance->fixedTimeExecution && instance->fixedTimeExecution->point &&
+      instance->fixedTimeExecution->point->isActive() &&
+      instance->fixedTimeExecution->point->needsPhysicalResidualScale())
+    point = instance->fixedTimeExecution->point.get();
+  if (point) {
+    uint64_t bytes;
+    if (!PreparationAccounting::multiply(instance->nonZeroValuesNumber,
+            sizeof(std::pair<sunindextype, double>), bytes) ||
+        !instance->chargeRequiredPreparation(instance->nonZeroValuesNumber, bytes) ||
+        !instance->chargeRequiredPreparation(instance->scalarVariablesNumber)) {
+      IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
+      return -1;
+    }
+  }
+  // Both registrations use exactly the same legacy value seed for an outer
+  // algebraic column. Capture its direct term before either Schur projection.
+  // State directions, both response traversals and both projections stay fresh.
+  // 中文：只复用同一点代数列的直接偏导；两次完整响应各自投影，状态率另算。
+  const bool shareAlgebraicDirect = point && alpha == 0 &&
+                                    SM_SPARSETYPE_S(jacobianMatrix) == CSR_MAT;
+  auto fillDirect = [&](JacobianPurpose directPurpose) -> int {
+  auto *fixed = instance->fixedTimeExecution.get();
+  // Lease ownership follows the outer trial, including the two column seeds.
+  // 中文：使用外层试探目的。独立方向只共享写后且种子无关的原值。
+  DirectTraversal valuesLease(*instance, time, purpose);
+  const uint64_t generation = valuesLease.generation();
   int batchStatus = 0;
-  instance->equationsParallelIteration(
+  std::atomic<int> algebraicCallbackStatus{0};
+  instance->visitDirectFamilies(
       EquationsParallelIterationKind::Jacobian,
+      purpose == JacobianPurpose::Integration &&
+          directPurpose == JacobianPurpose::Integration,
+      time, alpha, nullptr, batchStatus,
       [&](Equation eq, const std::vector<int64_t> &equationIndices,
-          const JacobianSeedsMap &jacobianSeedsMap) {
-        uint64_t equationArrayOffset = instance->equationOffsets[eq];
-
-        uint64_t equationScalarOffset =
-            getEquationFlatIndex(equationIndices, instance->equationRanges[eq]);
-
-        if (eq < instance->batchJacobianFunctions.size() &&
-            instance->batchJacobianFunctions[eq].enabled) {
-          // 中文：只有单 worker、非 C2 实例发布可用计划；失败回调必须传播，不能在数值状态已部分更新时静默重试标量路线。
-          // Only single-worker, non-C2 instances publish an enabled plan.
-          // A failed callback propagates; it must never silently retry through
-          // the scalar path with partially updated numeric state.
-          if (!batchStatus && equationScalarOffset == 0)
-            batchStatus = instance->evaluateBatchJacobian(eq, time, alpha);
+          const DirectSeeds &jacobianSeedsMap, bool whole) {
+        if (batchStatus)
+          return;
+        valuesLease.selectEquation(eq);
+        if (whole) {
+          auto invoke = [&] { return instance->evaluateBatchJacobian(eq, time, alpha); };
+          batchStatus = instance->fixedTimeTrialActive()
+              ? AlgebraicExecution::invokeCallback(invoke) : invoke();
           return;
         }
+        uint64_t equationArrayOffset = instance->equationOffsets[eq];
+        uint64_t equationScalarOffset =
+            getEquationFlatIndex(equationIndices, instance->equationRanges[eq]);
 
         uint64_t scalarEquationIndex =
             equationArrayOffset + equationScalarOffset;
 
         assert(scalarEquationIndex < instance->getNumOfScalarEquations());
 
-        // Compute the column indexes that may be non-zeros.
-        std::vector<JacobianColumn> jacobianColumns =
-            instance->computeJacobianColumns(eq, equationIndices.data());
-        std::vector<JacobianColumn> directJacobianColumns =
+        auto &row = instance->jacobianMatrixData[scalarEquationIndex];
+        for (auto &entry : row) entry.second = 0.0;
+        const bool sorted = orderedColumns(row);
+        const auto directColumns =
             instance->computeAccessedJacobianColumns(
                 eq, equationIndices.data(), false);
-        std::set<JacobianColumn> directColumns(directJacobianColumns.begin(),
-                                               directJacobianColumns.end());
 
+        // 中文：偏导按该行实际访问的标量变量定位。
         // For every scalar variable with respect to which the equation must be
         // partially differentiated.
-        for (size_t i = 0, e = jacobianColumns.size(); i < e; ++i) {
-          const JacobianColumn &column = jacobianColumns[i];
+        for (const JacobianColumn &column : directColumns) {
           Variable variable = column.first;
           const auto &variableIndices = column.second;
 
@@ -6945,64 +7224,126 @@ int IDAInstance::jacobianMatrix(realtype time, realtype alpha,
           uint64_t variableScalarOffset = getVariableFlatIndex(
               instance->variablesDimensions[variable], column.second);
 
+          const auto index = static_cast<sunindextype>(variableArrayOffset + variableScalarOffset);
+          auto entry = findColumn(row, index, sorted);
+          if (entry == row.end()) {
+            algebraicCallbackStatus.store(-1);
+            return;
+          }
+          const bool sharedColumn = shareAlgebraicDirect &&
+              instance->getVariableKind(variable) == VariableKind::ALGEBRAIC &&
+              !instance->isLocalVariable(variable);
+          if (sharedColumn && directPurpose == JacobianPurpose::FixedStatePoint) {
+            const auto *starts = SUNSparseMatrix_IndexPointers(jacobianMatrix);
+            const auto slot = starts[scalarEquationIndex] + (entry - row.begin());
+            if (slot >= starts[scalarEquationIndex + 1] ||
+                SUNSparseMatrix_IndexValues(jacobianMatrix)[slot] != index) {
+              algebraicCallbackStatus.store(-1);
+              return;
+            }
+            entry->second = SUNSparseMatrix_Data(jacobianMatrix)[slot];
+            continue;
+          }
           double jacobianFunctionResult = 0;
-          if (directColumns.find(column) != directColumns.end()) {
+          {
             auto jacobianFunction =
                 instance->jacobianFunctions[eq][variable].first;
-            auto seedsMapIt = jacobianSeedsMap.find(jacobianFunction);
-            assert(seedsMapIt != jacobianSeedsMap.end());
-            assert(jacobianFunction != nullptr);
+            auto seedsMapIt = jacobianSeedsMap.find(variable);
+            if (seedsMapIt == jacobianSeedsMap.end() || !jacobianFunction) {
+              algebraicCallbackStatus.store(-1);
+              return;
+            }
 
             if (marco::runtime::simulation::getOptions().profiling)
               ++instance->epochScalarJacobianCalls;
-            jacobianFunctionResult = jacobianFunction(
-                time, equationIndices.data(), variableIndices.data(), alpha,
-                instance->memoryPoolId, seedsMapIt->second.data());
+            auto invoke = [&] {
+              if (generation && alpha == 0 && fixed->publication->hasSharedPartials()) {
+                const bool rate = directPurpose == JacobianPurpose::FixedStatePoint &&
+                                  instance->stateVariablesMapping.count(variable);
+                int read = fixed->publication->readPartial(generation,eq,equationScalarOffset,
+                    variable,variableScalarOffset,rate,jacobianFunctionResult);
+                if (read) return read > 0 ? 0 : -1;
+              }
+              if (directPurpose == JacobianPurpose::FixedStatePoint || sharedColumn)
+                return instance->evaluatePointJacobianEntry(eq, column,
+                    equationIndices.data(), time, seedsMapIt->second.data(),
+                    seedsMapIt->second.size(), jacobianFunctionResult) == 0 ? 0 : -1;
+              jacobianFunctionResult = jacobianFunction(
+                  time, equationIndices.data(), variableIndices.data(), alpha,
+                  instance->memoryPoolId, seedsMapIt->second.data());
+              return std::isfinite(jacobianFunctionResult) ? 0 : 1;
+            };
+            if (directPurpose == JacobianPurpose::FixedStatePoint || instance->fixedTimeTrialActive()) {
+              int status = AlgebraicExecution::invokeCallback(invoke);
+              if (status) {
+                if (status < 0) algebraicCallbackStatus.store(-1);
+                else { int expected = 0; algebraicCallbackStatus.compare_exchange_strong(expected, 1); }
+                return;
+              }
+            } else {
+              invoke();
+            }
           }
 
-          instance->jacobianMatrixData[scalarEquationIndex][i].second =
-              jacobianFunctionResult;
-
-          auto index = static_cast<sunindextype>(variableArrayOffset +
-                                                 variableScalarOffset);
-
-          instance->jacobianMatrixData[scalarEquationIndex][i].first = index;
+          entry->second = jacobianFunctionResult;
         }
       });
 
-  if (batchStatus) {
-    IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
-    return batchStatus;
+  if (int status = algebraicCallbackStatus.load()) {
+    return status;
   }
-
-  if (!instance->applyConstraintSchur(time, alpha)) {
+  if (batchStatus == 0) valuesLease.finish();
+  return batchStatus;
+  };
+  int directStatus = fillDirect(point ? JacobianPurpose::Integration : purpose);
+  if (directStatus) {
+    IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
+    return directStatus;
+  }
+  if (shareAlgebraicDirect &&
+      (!instance->chargeRequiredPreparation(instance->nonZeroValuesNumber) ||
+       !writeJacobianRows(jacobianMatrix, instance->jacobianMatrixData,
+                          instance->nonZeroValuesNumber))) {
     IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
     return -1;
   }
 
-  // Move the partial derivatives into the SUNDIALS sparse matrix.
-  sunindextype *rowPtrs = SUNSparseMatrix_IndexPointers(jacobianMatrix);
-  sunindextype *columnIndices = SUNSparseMatrix_IndexValues(jacobianMatrix);
-
-  sunindextype offset = 0;
-  *rowPtrs++ = offset;
-
-  for (const auto &row : instance->jacobianMatrixData) {
-    offset += static_cast<sunindextype>(row.size());
-    *rowPtrs++ = offset;
-
-    for (const auto &column : row) {
-      *columnIndices++ = column.first;
-      *jacobian++ = column.second;
+  std::function<bool()> advancePointDirection;
+  if (point)
+    advancePointDirection = [&] {
+      return point->capturePhysicalJacobian(instance->jacobianMatrixData) &&
+             fillDirect(JacobianPurpose::FixedStatePoint) == 0;
+    };
+  if (shareAlgebraicDirect && instance->fixedTimeExecution->checkingInitial) {
+    int status = instance->fixedTimeExecution->checkingInitial->pointMatrix(
+        time, advancePointDirection);
+    IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
+    return status;
+  }
+  if (purpose == JacobianPurpose::Integration) {
+    auto route = AugmentedLinearSolver::assemble(*instance, jacobianMatrix, time, alpha);
+    if (route != AugmentedLinearSolver::Result::Schur) {
+      IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
+      return route == AugmentedLinearSolver::Result::Ready ? 0 : -1;
     }
   }
+  if (!instance->applyConstraintSchur(time, alpha, purpose, advancePointDirection)) {
+    IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
+    return -1;
+  }
 
-  assert(rowPtrs == SUNSparseMatrix_IndexPointers(jacobianMatrix) +
-                        instance->getNumOfScalarEquations() + 1);
-  assert(columnIndices == SUNSparseMatrix_IndexValues(jacobianMatrix) +
-                              instance->nonZeroValuesNumber);
-  assert(jacobian ==
-         SUNSparseMatrix_Data(jacobianMatrix) + instance->nonZeroValuesNumber);
+  // 中文：点一致化和局部代数求解器仍使用原 CSR 布局。
+  // Point consistency and local algebraic solvers request the original CSR.
+  if (SM_SPARSETYPE_S(jacobianMatrix) == CSC_MAT) {
+    if (!instance->writeIntegrationJacobian(jacobianMatrix)) {
+      IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
+      return -1;
+    }
+  } else if (!writeJacobianRows(jacobianMatrix, instance->jacobianMatrixData,
+                                instance->nonZeroValuesNumber)) {
+    IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
+    return -1;
+  }
 
   IDA_PROFILER_PARTIAL_DERIVATIVES_STOP
 
@@ -7027,6 +7368,10 @@ int IDAInstance::jacobianMatrix(realtype time, realtype alpha,
   }
 
   return IDA_SUCCESS;
+} catch (...) {
+  static_cast<IDAInstance *>(userData)->expectedConstraintFailure = true;
+  std::cerr << "[IDA] Jacobian callback exception\n";
+  return -1;
 }
 
 uint64_t IDAInstance::getNumOfArrayVariables() const {
@@ -7133,6 +7478,7 @@ void IDAInstance::iterateAccessedArrayVariables(
   }
 }
 
+// 中文：由方程坐标确定当前行需写入的列和各列对应的求导变量。
 /// Determine which of the columns of the current Jacobian row has to be
 /// populated, and with respect to which variable the partial derivative has
 /// to be performed. The row is determined by the indices of the equation.
@@ -7167,6 +7513,7 @@ IDAInstance::computeAccessedJacobianColumns(
         }
 
         if (accessOutOfBounds) {
+          // 中文：边界模板可能指向域外邻点，不能为这些坐标登记雅可比非零元。
           // Precomputed affine accesses may describe boundary stencils. On
           // boundary rows, out-of-range neighbors cannot be Jacobian nonzeros.
           continue;
@@ -7248,9 +7595,9 @@ IDAInstance::computeJacobianColumns(Equation eq,
   std::vector<JacobianColumn> allAccesses =
       computeAccessedJacobianColumns(eq, equationIndices, true);
   for (const auto &execution : constraintComponentExecutions) {
-    if (std::find(execution->outerEquations.begin(),
-                  execution->outerEquations.end(),
-                  eq) == execution->outerEquations.end()) {
+    if (std::find(execution->outerResidualConsumers.begin(),
+                  execution->outerResidualConsumers.end(),
+                  eq) == execution->outerResidualConsumers.end()) {
       continue;
     }
 
@@ -7273,39 +7620,11 @@ IDAInstance::computeJacobianColumns(Equation eq,
   return {columns.begin(), columns.end()};
 }
 
+// 中文：预先确定雅可比非零位置和容量，数值求值期间无需重复发现列结构。
 /// Compute the number of non-zero values in the Jacobian Matrix. Also
 /// compute the column indexes of all non-zero values in the Jacobian Matrix.
 /// This allows to avoid the recomputation of such indexes during the
 /// Jacobian evaluation.
-void IDAInstance::computeNNZ() {
-  nonZeroValuesNumber = 0;
-  std::vector<int64_t> equationIndices;
-
-  for (size_t eq = 0; eq < getNumOfVectorizedEquations(); ++eq) {
-    if (isLocalEquation(eq)) {
-      continue;
-    }
-
-    // Initialize the multidimensional interval of the vector equation.
-    uint64_t equationRank = equationRanges[eq].size();
-    equationIndices.resize(equationRank);
-
-    for (size_t i = 0; i < equationRank; ++i) {
-      const auto &iterationRange = equationRanges[eq][i];
-      int64_t beginIndex = iterationRange.begin;
-      equationIndices[i] = beginIndex;
-    }
-
-    // For every scalar equation in the vector equation.
-    do {
-      // Compute the column indexes that may be non-zeros
-      nonZeroValuesNumber +=
-          computeJacobianColumns(eq, equationIndices.data()).size();
-
-    } while (advanceEquationIndices(equationIndices, equationRanges[eq]));
-  }
-}
-
 void IDAInstance::rebuildJacobianMatrixStorage() {
   // 中文：basis/epoch 切换会改变 active outer rows 与 columns；重建只遍历 outer
   // descriptors，local closure 的 J_zz 仍由各 execution-group KINSOL 独立持有。
@@ -7331,77 +7650,19 @@ void IDAInstance::rebuildJacobianMatrixStorage() {
       std::vector<JacobianColumn> columns =
           computeJacobianColumns(equation, equationIndices.data());
       jacobianMatrixData[scalarEquationIndex].resize(columns.size());
+      // 中文：批量切向只更新数值，重启后须重新绑定列号，否则默认值会将所有项指向第零列。
+      // Batch tangents replace numerical values only. Rebuild their column
+      // identities from the same registered access map after every restart;
+      // value-initialized pairs would otherwise all designate column zero.
+      for (size_t i = 0; i < columns.size(); ++i) {
+        const auto &[variable, indices] = columns[i];
+        jacobianMatrixData[scalarEquationIndex][i].first =
+            variableOffsets[variable] +
+            getVariableFlatIndex(variablesDimensions[variable], indices);
+      }
       nonZeroValuesNumber += columns.size();
     } while (advanceEquationIndices(equationIndices,
                                     equationRanges[equation]));
-  }
-}
-
-void IDAInstance::computeThreadChunks() {
-  unsigned int numOfThreads = threadPool.getNumOfThreads();
-
-  int64_t chunksFactor =
-      std::max<int64_t>(1, getOptions().equationsChunksFactor);
-  int64_t numOfChunks = numOfThreads * chunksFactor;
-
-  uint64_t numOfVectorizedEquations = getNumOfVectorizedEquations();
-  uint64_t numOfScalarEquations = getNumOfScalarEquations();
-
-  size_t chunkSize = (numOfScalarEquations + numOfChunks - 1) / numOfChunks;
-
-  // The number of vectorized equations whose indices have been completely
-  // assigned.
-  uint64_t processedEquations = 0;
-
-  while (processedEquations < numOfVectorizedEquations) {
-    Equation equation = processedEquations;
-    uint64_t equationFlatSize = getEquationFlatSize(equation);
-    uint64_t equationFlatIndex = 0;
-
-    // Divide the ranges into chunks.
-    while (equationFlatIndex < equationFlatSize) {
-      uint64_t beginFlatIndex = equationFlatIndex;
-
-      uint64_t endFlatIndex = std::min(
-          beginFlatIndex + static_cast<uint64_t>(chunkSize), equationFlatSize);
-
-      std::vector<int64_t> beginIndices;
-      std::vector<int64_t> endIndices;
-
-      getEquationIndicesFromFlatIndex(beginFlatIndex, beginIndices,
-                                      equationRanges[equation]);
-
-      if (endFlatIndex == equationFlatSize) {
-        getEquationEndIndices(equation, endIndices);
-      } else {
-        getEquationIndicesFromFlatIndex(endFlatIndex, endIndices,
-                                        equationRanges[equation]);
-      }
-
-      JacobianSeedsMap jacobianSeedsMap;
-
-      iterateAccessedArrayVariables(equation, [&](Variable variable) {
-        auto jacobianFunction = jacobianFunctions[equation][variable].first;
-        const auto &seedSizes = jacobianFunctions[equation][variable].second;
-
-        for (const auto &seedSize : seedSizes) {
-          MemoryPool &memoryPool =
-              MemoryPoolManager::getInstance().get(memoryPoolId);
-          uint64_t seedId = memoryPool.create(seedSize);
-          jacobianSeedsMap[jacobianFunction].push_back(seedId);
-        }
-      });
-
-      threadEquationsChunks.emplace_back(equation, std::move(beginIndices),
-                                         std::move(endIndices),
-                                         std::move(jacobianSeedsMap));
-
-      // Move to the next chunk.
-      equationFlatIndex = endFlatIndex;
-    }
-
-    // Move to the next vectorized equation.
-    ++processedEquations;
   }
 }
 
@@ -7428,20 +7689,21 @@ void IDAInstance::copyVariablesFromMARCO(
       continue;
     }
 
-    uint64_t variableArrayOffset = variableOffsets[var];
-    const auto &dimensions = variablesDimensions[var];
-
+    uint64_t offset = variableOffsets[var];
+    auto getterFn = algebraicAndStateVariablesGetters[var];
+    const auto derivativeVariablePositionIt = stateVariablesMapping.find(var);
+    const bool state = derivativeVariablePositionIt != stateVariablesMapping.end();
+    if (!marco::runtime::simulation::getOptions().debug &&
+        ContiguousVarRun::transfer<false>(
+            varsPtr + offset, dersPtr + offset, variableOffsets[var+1]-offset,
+            getterFn.slot, state, state ? derivativeVariablesGetters[
+                derivativeVariablePositionIt->second].slot : nullptr))
+      continue;
     std::vector<uint64_t> varIndices;
     getVariableBeginIndices(var, varIndices);
-
     do {
-      uint64_t variableScalarOffset =
-          getVariableFlatIndex(dimensions, varIndices.data());
-
-      uint64_t offset = variableArrayOffset + variableScalarOffset;
-
-      // Get the state / algebraic variable.
-      auto getterFn = algebraicAndStateVariablesGetters[var];
+      assert(offset == variableOffsets[var] +
+                       getVariableFlatIndex(variablesDimensions[var], varIndices.data()));
       auto value = static_cast<realtype>(getterFn(varIndices.data()));
       varsPtr[offset] = value;
 
@@ -7452,8 +7714,8 @@ void IDAInstance::copyVariablesFromMARCO(
                   << value << std::endl;
       }
 
+      // 中文：只有状态坐标才有独立的物理导数入口。
       // Get the derivative variable, if the variable was a state.
-      auto derivativeVariablePositionIt = stateVariablesMapping.find(var);
 
       if (derivativeVariablePositionIt != stateVariablesMapping.end()) {
         auto derGetterFn =
@@ -7470,6 +7732,7 @@ void IDAInstance::copyVariablesFromMARCO(
                     << derValue << std::endl;
         }
       }
+      ++offset;
     } while (advanceVariableIndices(varIndices, variablesDimensions[var]));
   }
 
@@ -7499,20 +7762,21 @@ void IDAInstance::copyVariablesIntoMARCO(
       continue;
     }
 
-    uint64_t variableArrayOffset = variableOffsets[var];
-    const auto &dimensions = variablesDimensions[var];
-
+    uint64_t offset = variableOffsets[var];
+    const auto derivativeVariablePositionIt = stateVariablesMapping.find(var);
+    auto setterFn = algebraicAndStateVariablesSetters[var];
+    const bool state = derivativeVariablePositionIt != stateVariablesMapping.end();
+    if (!marco::runtime::simulation::getOptions().debug &&
+        ContiguousVarRun::transfer<true>(
+            varsPtr + offset, dersPtr + offset, variableOffsets[var+1]-offset,
+            setterFn.slot, state, state ? derivativeVariablesSetters[
+                derivativeVariablePositionIt->second].slot : nullptr))
+      continue;
     std::vector<uint64_t> varIndices;
     getVariableBeginIndices(var, varIndices);
-
     do {
-      uint64_t variableScalarOffset =
-          getVariableFlatIndex(dimensions, varIndices.data());
-
-      uint64_t offset = variableArrayOffset + variableScalarOffset;
-
-      // Set the state / algebraic variable.
-      auto setterFn = algebraicAndStateVariablesSetters[var];
+      assert(offset == variableOffsets[var] +
+                       getVariableFlatIndex(variablesDimensions[var],varIndices.data()));
       auto value = static_cast<double>(varsPtr[offset]);
 
       if (marco::runtime::simulation::getOptions().debug) {
@@ -7528,8 +7792,8 @@ void IDAInstance::copyVariablesIntoMARCO(
         return getterFn(varIndices.data()) == value;
       }() && "Variable value not set correctly");
 
+      // 中文：写回导数时沿用对应状态的坐标。
       // Set the derivative variable, if the variable was a state.
-      auto derivativeVariablePositionIt = stateVariablesMapping.find(var);
 
       if (derivativeVariablePositionIt != stateVariablesMapping.end()) {
         auto derSetterFn =
@@ -7552,131 +7816,11 @@ void IDAInstance::copyVariablesIntoMARCO(
           return derGetterFn(varIndices.data()) == derValue;
         }() && "Derivative value not set correctly");
       }
+      ++offset;
     } while (advanceVariableIndices(varIndices, variablesDimensions[var]));
   }
 
   IDA_PROFILER_COPY_VARS_INTO_MARCO_STOP
-}
-
-void IDAInstance::equationsParallelIteration(
-    EquationsParallelIterationKind kind,
-  std::function<void(Equation equation,
-                     const std::vector<int64_t> &equationIndices,
-                     const JacobianSeedsMap &jacobianSeedsMap)>
-      processFn) {
-  // 中文：按 chunk 把 vectorized equation 的标量点分给线程；profiling/debug
-  // 模式会记录每个 worker 的实际负载。
-  // English: Shard scalar points of vectorized equations across worker chunks;
-  // profiling/debug mode records the actual work handled by each worker.
-  unsigned int numOfThreads = threadPool.getNumOfThreads();
-  std::atomic_size_t chunkIndex = 0;
-  const auto &simulationOptions = marco::runtime::simulation::getOptions();
-  bool collectStats = simulationOptions.debug || simulationOptions.profiling;
-  std::vector<profiling::ParallelThreadWorkStats> threadWork(
-      collectStats ? numOfThreads : 0);
-  std::vector<std::thread::id> threadIds(collectStats ? numOfThreads : 0);
-  const bool runtimeProbe = isRuntimeIDAProbeEnabled();
-  auto iterationStart = runtimeProbe ? std::chrono::steady_clock::now()
-                                    : std::chrono::steady_clock::time_point{};
-  std::atomic<uint64_t> processedScalarEquations{0};
-
-  auto job = [&](unsigned int thread) {
-      if (collectStats) {
-        threadIds[thread] = std::this_thread::get_id();
-      }
-
-      size_t assignedChunk;
-
-      while ((assignedChunk = chunkIndex++) < threadEquationsChunks.size()) {
-        if (collectStats) {
-          ++threadWork[thread].chunks;
-        }
-
-        const ThreadEquationsChunk &chunk =
-            threadEquationsChunks[assignedChunk];
-
-        Equation equation = std::get<0>(chunk);
-        std::vector<int64_t> equationIndices = std::get<1>(chunk);
-
-        do {
-          assert([&]() -> bool {
-            if (equationIndices.size() != equationRanges[equation].size()) {
-              return false;
-            }
-
-            for (size_t i = 0, rank = equationIndices.size(); i < rank; ++i) {
-              if (equationIndices[i] < equationRanges[equation][i].begin ||
-                  equationIndices[i] >= equationRanges[equation][i].end) {
-                return false;
-              }
-            }
-
-            return true;
-          }() && "Invalid equation indices");
-
-          processFn(equation, equationIndices, std::get<3>(chunk));
-
-          if (runtimeProbe) {
-            uint64_t processed = ++processedScalarEquations;
-            if (processed % 1024 == 0) {
-              std::cerr << "[ida-runtime-probe] "
-                        << getParallelIterationKindName(kind)
-                        << " progress scalar_equations=" << processed
-                        << " elapsed_ms="
-                        << elapsedMillisecondsSince(iterationStart)
-                        << std::endl;
-            }
-          }
-
-          if (collectStats) {
-            ++threadWork[thread].scalarEquations;
-          }
-        } while (advanceEquationIndicesUntil(
-            equationIndices, equationRanges[equation], std::get<2>(chunk)));
-      }
-  };
-
-  if (numOfThreads == 1) {
-    // 中文：单 worker 在调用线程及其 TLS 中执行，保留相同 chunk/seed，仅省去每次回调的队列交接。
-    // A single worker uses the caller's thread (and TLS). Keep exactly the
-    // same chunks and seeds, without a queue hand-off for each callback.
-#ifdef THREADS_ENABLE
-    try {
-      job(0);
-    } catch (...) {
-      // 中文：原 worker 线程中的未捕获异常同样导致终止，保持该语义。
-      // An uncaught exception on the former worker thread terminated too.
-      std::terminate();
-    }
-#else
-    // 中文：未启用线程的构建中，ThreadPool::async 会传播异常。
-    // ThreadPool::async propagates exceptions in non-threaded builds.
-    job(0);
-#endif
-  } else {
-    for (unsigned int thread = 0; thread < numOfThreads; ++thread) {
-      threadPool.async([&, thread]() { job(thread); });
-    }
-    threadPool.wait();
-  }
-
-  if (runtimeProbe) {
-    std::cerr << "[ida-runtime-probe] " << getParallelIterationKindName(kind)
-              << " iteration done scalar_equations="
-              << processedScalarEquations.load()
-              << " elapsed_ms=" << elapsedMillisecondsSince(iterationStart)
-              << std::endl;
-  }
-
-  if (simulationOptions.debug) {
-    printParallelIterationStats(kind, threadWork, threadIds);
-  }
-
-  if (kind == EquationsParallelIterationKind::Residuals) {
-    IDA_PROFILER_RESIDUALS_PARALLEL_WORK_RECORD(threadWork)
-  } else {
-    IDA_PROFILER_PARTIAL_DERIVATIVES_PARALLEL_WORK_RECORD(threadWork)
-  }
 }
 
 void IDAInstance::getVariableBeginIndices(
@@ -7720,6 +7864,12 @@ void IDAInstance::getEquationEndIndices(Equation equation,
 }
 
 void IDAInstance::printStatistics() const {
+  if (fixedTimeExecution && fixedTimeExecution->point)
+    fixedTimeExecution->point->printStatistics();
+  if (getAlgebraicExecution()) {
+    getAlgebraicExecution()->printStatistics();
+    return;
+  }
   if (getNumOfScalarEquations() == 0) {
     return;
   }
@@ -7809,6 +7959,31 @@ bool IDAInstance::idaInit() {
 }
 
 bool IDAInstance::idaSVTolerances() {
+  // 中文：每个代次从配置的绝对容差重新缩放，名义量缺省或关闭时恢复统一标量策略。
+  // Rebuild from the configured base on every epoch, never compound a scale.
+  // Reset from the same scalar policy for undeclared and disabled nominals.
+  for (Variable v = 0; v < getNumOfArrayVariables(); ++v) {
+    if (isLocalVariable(v) || !variableNominalGetters[v]) continue;
+    const auto &dims = variablesDimensions[v];
+    auto it = dims.indicesBegin();
+    const auto n = getVariableFlatSize(v);
+    const double base = getOptions().absoluteTolerance;
+    double ceiling = explicitAbsoluteLimit() ? base : std::numeric_limits<double>::infinity();
+    if (getVariableKind(v) != VariableKind::STATE)
+      ceiling = std::min(ceiling, double(getOptions().maxAlgebraicAbsoluteTolerance));
+    for (uint64_t j = 0; j < n; ++j, ++it) {
+      if (it == dims.indicesEnd()) return false;
+      double nominal = variableNominalGetters[v](*it);
+      auto &weight = N_VGetArrayPointer(tolerancesVector)[variableOffsets[v] + j];
+      if (!scaling::tolerance(base, nominal, nominalScaling(), weight, ceiling)) {
+        std::cerr << "[IDA] nominal must be positive and finite; invalid absolute tolerance at variable "
+                  << v << " offset " << j << '\n';
+        return false;
+      }
+      if (tracePublicationGate() && j == 0)
+        std::cerr << "[IDA] nominal=" << nominal << " base=" << base << " atol=" << weight << '\n';
+    }
+  }
   auto retVal = IDASVtolerances(idaMemory, getOptions().relativeTolerance,
                                 tolerancesVector);
 
@@ -7835,7 +8010,8 @@ bool IDAInstance::idaSVTolerances() {
 }
 
 bool IDAInstance::idaSetLinearSolver() {
-  auto retVal = IDASetLinearSolver(idaMemory, linearSolver, sparseMatrix);
+  auto retVal = IDASetLinearSolver(idaMemory, linearSolver,
+      fixedTimeExecution && fixedTimeExecution->krylov ? nullptr : sparseMatrix);
 
   if (retVal == IDALS_MEM_NULL) {
     std::cerr << "IDASetLinearSolver - The ida_mem pointer is NULL"
@@ -8005,6 +8181,8 @@ bool IDAInstance::idaSetId() {
 }
 
 bool IDAInstance::idaSetJacobianFunction() {
+  if (fixedTimeExecution && fixedTimeExecution->krylov)
+    return fixedTimeExecution->krylov->attach();
   auto retVal = IDASetJacFn(idaMemory, jacobianMatrix);
 
   if (retVal == IDA_MEM_NULL) {
@@ -8222,9 +8400,12 @@ void IDAInstance::printResidualsVector(N_Vector residuals) const {
   }
 }
 
+// 中文：此输出逐项访问求解向量，仅适合调试。
 // Highly inefficient, use only for debug purposes.
 static double getCellFromSparseMatrix(SUNMatrix matrix, uint64_t rowIndex,
                                       uint64_t columnIndex) {
+  if (SM_SPARSETYPE_S(matrix) == CSC_MAT)
+    std::swap(rowIndex, columnIndex);
   realtype *data = SUNSparseMatrix_Data(matrix);
 
   sunindextype *rowPtrs = SUNSparseMatrix_IndexPointers(matrix);
@@ -8243,10 +8424,17 @@ static double getCellFromSparseMatrix(SUNMatrix matrix, uint64_t rowIndex,
 }
 
 void IDAInstance::printJacobianMatrix(SUNMatrix jacobianMatrix) const {
+  // 中文：IDA矩阵只含当前outer布局。局部及未激活epoch句柄不得作为
+  // 行／列打印，否则诊断会越过实际稀疏存储并改变运行结果。
+  // The IDA matrix contains only the current outer layout. Local and inactive
+  // epoch handles must not be printed as rows/columns: doing so reads outside
+  // the actual sparse storage and makes diagnostics change execution.
   uint64_t numOfArrayVariables = getNumOfArrayVariables();
 
   // Print the heading row.
   for (Variable var = 0; var < numOfArrayVariables; ++var) {
+    if (isLocalVariable(var))
+      continue;
     std::vector<uint64_t> variableIndices;
     getVariableBeginIndices(var, variableIndices);
 
@@ -8263,6 +8451,8 @@ void IDAInstance::printJacobianMatrix(SUNMatrix jacobianMatrix) const {
   uint64_t rowFlatIndex = 0;
 
   for (Equation eq = 0; eq < numOfVectorizedEquations; ++eq) {
+    if (isLocalEquation(eq))
+      continue;
     std::vector<int64_t> equationIndices;
     getEquationBeginIndices(eq, equationIndices);
 
@@ -8274,6 +8464,8 @@ void IDAInstance::printJacobianMatrix(SUNMatrix jacobianMatrix) const {
       bool previousNegative = false;
 
       for (Variable var = 0; var < numOfArrayVariables; ++var) {
+        if (isLocalVariable(var))
+          continue;
         std::vector<uint64_t> varIndices;
         getVariableBeginIndices(var, varIndices);
 
@@ -8345,6 +8537,20 @@ static void idaFree_void(void *instance) {
 }
 
 RUNTIME_FUNC_DEF(idaFree, void, PTR(void))
+
+static void idaSetModelEventsV1_void(void *instance, void *description) {
+  static_cast<IDAInstance *>(instance)->setModelEventsV1(
+      static_cast<const ModelEventsV1 *>(description));
+}
+RUNTIME_FUNC_DEF(idaSetModelEventsV1, void, PTR(void), PTR(void))
+
+static bool idaModelEventTruthV1_i1(void *instance, uint64_t family,
+                                    uint64_t coordinate, bool initialValue) {
+  return instance ? static_cast<IDAInstance *>(instance)->modelEventTruthV1(
+                        family, coordinate, initialValue)
+                  : initialValue;
+}
+RUNTIME_FUNC_DEF(idaModelEventTruthV1, bool, PTR(void), uint64_t, uint64_t, bool)
 
 //===---------------------------------------------------------------------===//
 // idaSetStartTime

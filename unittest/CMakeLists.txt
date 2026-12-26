@@ -15,7 +15,22 @@ if (MARCO_ENABLE_SUNDIALS)
     # English: These tests cover the shared IDA/KINSOL sparse core and switch transactions.
     target_sources(MARCORuntimeTest PRIVATE
         DiscontinuityCoordinatorTest.cpp
+        ModelEventsV1Test.cpp
+        IDAModelEventsTest.cpp
+        IDAAlgebraicExecutionTest.cpp
+        FixedStatePointExecutionTest.cpp
+        StablePointValuesTest.cpp
+        FeedbackDirectionsTest.cpp
+        SourceAffineSolveTest.cpp
+        InitialAlgebraicPredictorTest.cpp
+        IDAJacobianSeedsV1Test.cpp
         IDAConstraintConditionTest.cpp
+        IDAConstraintScopeTest.cpp
+    C2ReconstructionRegistrationTest.cpp
+    C2ReconstructionFragmentsTest.cpp
+        PreparationAccountingTest.cpp
+        ReconstructedNonlinearSystemTest.cpp
+        ReconstructedNonlinearBlocksTest.cpp
         IDALocalOnlyTest.cpp
         IDABatchResidualTest.cpp
         IDABatchJacobianTest.cpp

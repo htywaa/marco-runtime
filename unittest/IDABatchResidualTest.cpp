@@ -92,7 +92,7 @@ auto prepare(IDAInstance &instance, bool split = false) {
 } // namespace
 
 TEST(IDABatchResidualTest, FreshWholeRangePreservesReverseMappingAndMultiWorker) {
-  for (unsigned workers : {1u, 2u}) {
+  for (unsigned workers : {1u, 2u, 8u}) {
     Guard guard(workers);
     IDAInstance instance;
     auto equation = prepare(instance);
@@ -103,13 +103,6 @@ TEST(IDABatchResidualTest, FreshWholeRangePreservesReverseMappingAndMultiWorker)
       for (unsigned i = 0; i < values.size(); ++i)
         EXPECT_NEAR(values[i], .1 * step + i, 1e-8);
     }
-#ifdef THREADS_ENABLE
-    if (workers != 1) {
-      EXPECT_EQ(batchCalls, 0u);
-      EXPECT_GT(scalarCalls, 0u);
-      continue;
-    }
-#endif
     EXPECT_GT(batchCalls, 4u);
     EXPECT_EQ(scalarCalls, 0u);
     EXPECT_TRUE(observedCaller);

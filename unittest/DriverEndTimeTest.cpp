@@ -12,6 +12,7 @@
 #include <cmath>
 #include <filesystem>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -37,12 +38,23 @@ protected:
   CLI savedCLI = std::move(getCLI());
   std::filesystem::path previousDirectory = std::filesystem::current_path();
   std::filesystem::path directory;
+  bool ownsDirectory{false};
 
   void SetUp() override {
-    directory = std::filesystem::temp_directory_path() /
-        ("marco-end-time-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
-    ASSERT_TRUE(std::filesystem::create_directory(directory));
+    // Timestamp-only paths can collide across concurrent test executables.
+    // Atomic creation, not the proposed name, grants cleanup ownership.
+    // 中文：原子创建成功才取得清理权；失败不得删除其它测试的目录。
+    std::random_device nonce;
+    for (unsigned attempt=0;attempt<64 && !ownsDirectory;++attempt) {
+      directory = std::filesystem::temp_directory_path() /
+          ("marco-end-time-" + std::to_string(
+              std::chrono::steady_clock::now().time_since_epoch().count()) +
+              "-" + std::to_string(nonce()));
+      std::error_code error;
+      ownsDirectory=std::filesystem::create_directory(directory,error);
+      ASSERT_FALSE(error) << error.message();
+    }
+    ASSERT_TRUE(ownsDirectory) << "unique temporary-directory allocation exhausted";
     std::filesystem::current_path(directory);
     printing::printOptions() = {};
     simulation::getOptions() = {};
@@ -60,7 +72,7 @@ protected:
   }
   void TearDown() override {
     std::filesystem::current_path(previousDirectory);
-    std::filesystem::remove_all(directory);
+    if (ownsDirectory) std::filesystem::remove_all(directory);
     printing::printOptions() = savedPrint;
     simulation::getOptions() = savedSimulation;
 #ifdef TEST_RUNGE_KUTTA

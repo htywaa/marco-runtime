@@ -1,10 +1,18 @@
+// 中文：常规分配与隔离回调共用入口，回调只可借用当前线程帧的存储和种子。
+// English: Shared allocation entry points restrict isolated callbacks to the current thread's frame and seeds.
+
 #include "marco/Runtime/Support/MemoryManagement.h"
+#include "IsolatedCall.h"
 #include <cassert>
 #include <cstdlib>
 #include <memory>
 #include <vector>
 
 using namespace ::marco::runtime;
+
+// 中文：跨库调用须看到同一活动帧，其他线程的试探不得改变该指针。
+// English: Calls across shared libraries must see the same active frame, isolated from trials on other threads.
+thread_local isolated::Call *isolated::Call::current = nullptr;
 
 #ifdef MARCO_PROFILING
 
@@ -130,6 +138,8 @@ marco::runtime::profiling::MemoryProfiler &memoryProfiler() {
 #endif
 
 void *marco_malloc(int64_t sizeInBytes) {
+  if (auto *frame = isolated::Call::current)
+    return frame->take(sizeInBytes);
 #ifdef MARCO_PROFILING
   if (::marco::runtime::simulation::getOptions().profiling) {
     ::memoryProfiler().startTimer();
@@ -168,6 +178,8 @@ void *marco_realloc(void *ptr, int64_t sizeInBytes) {
 }
 
 void marco_free(void *ptr) {
+  if (auto *frame = isolated::Call::current)
+    return frame->release(ptr);
 #ifdef MARCO_PROFILING
   if (::marco::runtime::simulation::getOptions().profiling) {
     ::memoryProfiler().free(ptr);
@@ -230,7 +242,18 @@ uint64_t MemoryPoolManager::create() {
 
 namespace {
 void *memoryPoolGet_pvoid(uint64_t pool, uint64_t buffer) {
-  MemoryPoolManager &manager = MemoryPoolManager::getInstance();
+  // All parallel seeds must belong to this worker, not merely to its pool.
+  // 中文：仅能使用本 worker 当前种子，不能凭池号写到其它任务。
+  if (auto *frame = isolated::Call::current) {
+    if (frame->pool != pool || buffer >= frame->count || !frame->ids ||
+        frame->ids[buffer] != buffer || !frame->seeds || !frame->seeds[buffer])
+      frame->decline();
+    return frame->seeds[buffer];
+  }
+  // Only the manager lives for the lifetime of this module. Resolve
+  // the current pool and buffer after the per-call worker check.
+  // 中文：只绑定同一管理器，绝不保留可变池目录或种子指针。
+  static MemoryPoolManager &manager = MemoryPoolManager::getInstance();
   return static_cast<void *>(manager.get(pool).get(buffer));
 }
 } // namespace

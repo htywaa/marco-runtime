@@ -1,3 +1,6 @@
+// 中文：运行入口先建立实验默认值，再把采样点的发布时机交给各求解器驱动。
+// English: Initialize experiment defaults before handing control of sample publication to the solver driver.
+
 #include "marco/Runtime/Simulation/Runtime.h"
 #include "marco/Runtime/CLI/CLI.h"
 #include "marco/Runtime/Drivers/Driver.h"
@@ -267,6 +270,7 @@ void runtimeDeinit(Simulation &simulationInfo) {
 
   cli += printer->getCLIOptions();
 
+  // 中文：帮助文本读取当前配置，解析命令行前必须先设置模型的起止时间。
   // The default start and end time must be set before the CLI runs in order to
   // get the correct defaults in the help text.
   if (hasExperimentStartTime()) {
@@ -299,14 +303,16 @@ void runtimeDeinit(Simulation &simulationInfo) {
   // Tell the printer that the simulation has begun.
   simulation.getPrinter()->simulationBegin();
 
-  // Compute the initial conditions and print their values.
+  // 中文：初始方程求解尚不是动态后端的一致化证书。初始输出由驱动在
+  // 完成其既有准备（IDA calcIC等）后发布，不能提前输出较粗的猜测。
+  // The initial-equation solve does not certify the dynamic backend's
+  // consistency. Each driver publishes the initial row after its existing
+  // preparation, rather than exposing an earlier approximate initial guess.
   SIMULATION_PROFILER_INITIAL_MODEL_START
   icModelBegin();
   solveICModel();
   icModelEnd();
   SIMULATION_PROFILER_INITIAL_MODEL_STOP
-
-  simulation.getPrinter()->printValues();
 
   // Solve the dynamic model.
   SIMULATION_PROFILER_DYNAMIC_MODEL_START

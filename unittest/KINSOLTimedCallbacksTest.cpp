@@ -3,7 +3,9 @@
 #include "marco/Runtime/Support/MemoryManagement.h"
 #include "gtest/gtest.h"
 #include <array>
+#include <limits>
 #include <atomic>
+#include <stdexcept>
 #include <type_traits>
 
 #ifdef SUNDIALS_ENABLE
@@ -145,6 +147,70 @@ double matrixJacobian(double, const int64_t *rows, const uint64_t *columns,
 }
 } // namespace
 
+TEST(KINSOLTimedCallbacksTest,
+     AllPairsLexicalRowsWithAndWithoutPreparedLayout) {
+  for (bool prepared : {false, true}) {
+    matrixValues = {1, 2, 3, 4};
+    for (auto &visits : matrixColumnVisits)
+      visits.clear();
+    KINSOLInstance instance;
+    uint64_t dims[] = {2, 2};
+    int64_t bounds[] = {0, 2, 0, 2};
+    auto v = instance.addVariable(2, dims, matrixGet, matrixSet, "matrix");
+    auto e = instance.addEquation(bounds, 2, "x[i,j]");
+    instance.setTimedResidualFunction(e, matrixResidual);
+    instance.addTimedJacobianFunction(e, v, matrixJacobian, 0, nullptr);
+    if (prepared) {
+      ASSERT_TRUE(instance.requestImmutableAccessLayout());
+    }
+    ASSERT_TRUE(instance.configureInitializationAnchorScaling(0));
+    std::vector<double> response;
+    ASSERT_TRUE(instance.solveCurrentJacobian({42, 4, 30, 2}, response));
+    EXPECT_EQ(response, (std::vector<double>{42, 4, 30, 2}));
+    for (auto &visits : matrixColumnVisits) {
+      EXPECT_EQ(visits, (std::vector<uint64_t>{0, 1, 2, 3}));
+      visits.clear();
+    }
+    ASSERT_TRUE(instance.solve(3.5));
+    for (unsigned r = 0; r < 4; ++r)
+      EXPECT_NEAR(matrixValues[r], 4.5 + r, 1e-12);
+  }
+}
+
+TEST(KINSOLTimedCallbacksTest,
+     AllPairsNonFinitePreservesFullCallbackOrderAndRevokesSolve) {
+  matrixValues = {1, 2, 3, 4};
+  for (auto &visits : matrixColumnVisits)
+    visits.clear();
+  KINSOLInstance instance;
+  uint64_t dims[] = {2, 2};
+  int64_t bounds[] = {0, 2, 0, 2};
+  auto v = instance.addVariable(2, dims, matrixGet, matrixSet, "matrix");
+  auto e = instance.addEquation(bounds, 2, "x[i,j]");
+  instance.setTimedResidualFunction(e, matrixResidual);
+  instance.addTimedJacobianFunction(
+      e, v,
+      [](double t, const int64_t *row, const uint64_t *col, double a,
+         uint64_t pool, const uint64_t *seed) {
+        auto value = matrixJacobian(t, row, col, a, pool, seed);
+        if (t == 1 && !row[0] && !row[1] && !col[0] && col[1])
+          return std::numeric_limits<double>::quiet_NaN();
+        return value;
+      },
+      0, nullptr);
+  ASSERT_TRUE(instance.configureInitializationAnchorScaling(0));
+  for (auto &visits : matrixColumnVisits)
+    visits.clear();
+  ASSERT_FALSE(instance.factorizeCurrentJacobian(1));
+  for (auto &visits : matrixColumnVisits)
+    EXPECT_EQ(visits, (std::vector<uint64_t>{0, 1, 2, 3}));
+  std::vector<double> response;
+  EXPECT_FALSE(instance.solveCurrentJacobian({1, 2, 3, 4}, response));
+  ASSERT_TRUE(instance.factorizeCurrentJacobian(2));
+  ASSERT_TRUE(instance.solveCurrentJacobian({1, 2, 3, 4}, response));
+  EXPECT_EQ(response, (std::vector<double>{1, 2, 3, 4}));
+}
+
 TEST(KINSOLTimedCallbacksTest, MultidimensionalColumnsKeepCanonicalOrder) {
   // Crossed coordinates (0,1) and (1,0) must have one strict order. Exercise
   // actual sparse factorization and solve callbacks, including duplicate and
@@ -189,6 +255,84 @@ TEST(KINSOLTimedCallbacksTest, MultidimensionalColumnsKeepCanonicalOrder) {
             << "row=" << row << " reversed=" << reverse;
     }
   }
+}
+
+TEST(KINSOLTimedCallbacksTest, CompactRangesSurviveOptionalLayoutFailure) {
+  using Status = KINSOLInstance::RangeAccessRegistration;
+  using marco::runtime::MultidimensionalRange;
+  marco::runtime::sundials::kinsol::ScalarBlockPlan::Budget budget;
+  for (bool cache : {false, true}) {
+    matrixValues = {1, 2, 3, 4};
+    for (auto &visits : matrixColumnVisits)
+      visits.clear();
+    KINSOLInstance instance;
+    uint64_t shape[] = {2, 2};
+    int64_t rows[] = {0, 2, 0, 2};
+    auto variable = instance.addVariable(2, shape, matrixGet, matrixSet, "range_matrix");
+    auto equation = instance.addEquation(rows, 2, "range_matrix[i,j]=time+2*i+j+1");
+    for (int64_t column : {1, 0})
+      ASSERT_EQ(instance.addVariableRangeAccess(
+                    equation, variable,
+                    MultidimensionalRange{{0, 2}, {column, column + 1}}, budget),
+                Status::Registered);
+    // 中文：后续普通登记会使缓存失效，但不能抹掉必要范围；重叠列只求值一次。
+    // Later ordinary registration invalidates a cache, never an essential
+    // range. The overlapping column is evaluated just once per Jacobian row.
+    instance.addVariableAccess(equation, variable, matrixAccess<0, 1>);
+    instance.setTimedResidualFunction(equation, matrixResidual);
+    instance.addTimedJacobianFunction(equation, variable, matrixJacobian, 0, nullptr);
+    ASSERT_TRUE(cache ? instance.requestImmutableAccessLayout()
+                      : instance.requestImmutableAccessLayout(1, 1));
+    ASSERT_TRUE(instance.configureInitializationAnchorScaling(0));
+    std::vector<double> response;
+    ASSERT_TRUE(instance.solveCurrentJacobian({4, 3, 2, 1}, response));
+    EXPECT_EQ(response, (std::vector<double>{4, 3, 2, 1}));
+    ASSERT_TRUE(instance.solve(2.5));
+    for (unsigned row = 0; row < 4; ++row) {
+      EXPECT_NEAR(matrixValues[row], 3.5 + row, 1e-12);
+      ASSERT_FALSE(matrixColumnVisits[row].empty());
+      EXPECT_EQ(matrixColumnVisits[row].size() % 4, 0u);
+      for (size_t i = 0; i < matrixColumnVisits[row].size(); ++i)
+        EXPECT_EQ(matrixColumnVisits[row][i], i % 4);
+    }
+    EXPECT_EQ(instance.addVariableRangeAccess(
+                  equation, variable, MultidimensionalRange{{0, 2}, {0, 2}}, budget),
+              Status::InvalidInput);
+  }
+}
+
+TEST(KINSOLTimedCallbacksTest, RangeRegistrationRejectsInvalidOrUnfundedInput) {
+  using Status = KINSOLInstance::RangeAccessRegistration;
+  using marco::runtime::MultidimensionalRange;
+  KINSOLInstance instance;
+  uint64_t shape[] = {2, 2};
+  int64_t rows[] = {0, 2, 0, 2};
+  auto variable = instance.addVariable(2, shape, matrixGet, matrixSet, "range_matrix");
+  auto equation = instance.addEquation(rows, 2, "range_matrix[i,j]=time+2*i+j+1");
+  marco::runtime::sundials::kinsol::ScalarBlockPlan::Budget budget;
+  EXPECT_EQ(instance.addVariableRangeAccess(
+                equation, variable, MultidimensionalRange{{0, 2}}, budget),
+            Status::InvalidInput);
+  EXPECT_EQ(instance.addVariableRangeAccess(
+                equation, variable, MultidimensionalRange{{0, 3}, {0, 2}}, budget),
+            Status::InvalidInput);
+  EXPECT_EQ(instance.addVariableRangeAccess(
+                equation, variable, MultidimensionalRange{{-1, 1}, {0, 2}}, budget),
+            Status::InvalidInput);
+  auto tiny = budget;
+  tiny.storage = 0;
+  EXPECT_EQ(instance.addVariableRangeAccess(
+                equation, variable, MultidimensionalRange{{0, 2}, {0, 2}}, tiny),
+            Status::ResourceLimit);
+  EXPECT_EQ(tiny.storage, 0u);
+  EXPECT_EQ(instance.addVariableRangeAccess(
+                equation, variable, MultidimensionalRange{{0, 2}, {0, 2}}, budget),
+            Status::Registered);
+  instance.setTimedResidualFunction(equation, matrixResidual);
+  // 中文：真实范围已登记而回调缺失时准确失败，不进入空指针或缺列分解。
+  // A registered range without its callback fails before null calls or a
+  // silently incomplete factorization.
+  EXPECT_FALSE(instance.initialize());
 }
 
 namespace {
@@ -279,6 +423,109 @@ TEST(KINSOLTimedCallbacksTest, ImmutableGeometryDoesNotChangeEmptySystem) {
   ASSERT_TRUE(instance.requestImmutableAccessLayout());
   ASSERT_TRUE(instance.initialize());
   ASSERT_TRUE(instance.solve(0));
+}
+
+namespace {
+int callbackFault = 0;
+std::atomic<unsigned> callbackThrows{0};
+double throwingResidual(double time, const int64_t *rows) {
+  if (callbackFault == 1 && rows[0] == 2 &&
+      reversedValues[1] != 42) {
+    ++callbackThrows;
+    throw std::runtime_error("residual after Newton update");
+  }
+  return reverseResidual(time, rows);
+}
+double throwingJacobian(double time, const int64_t *rows,
+                        const uint64_t *columns, double alpha, uint64_t pool,
+                        const uint64_t *seeds) {
+  if (callbackFault == 2 && rows[0] == 2) {
+    ++callbackThrows;
+    throw std::runtime_error("Jacobian callback");
+  }
+  return reverseJacobian(time, rows, columns, alpha, pool, seeds);
+}
+}
+
+TEST(KINSOLTimedCallbacksTest, CallbackExceptionsJoinWorkersBeforeRollback) {
+#ifdef THREADS_ENABLE
+  auto &options = marco::runtime::multithreading::multithreadingOptions();
+  struct Restore {
+    decltype(options) target;
+    std::remove_reference_t<decltype(options)> saved;
+    ~Restore() { target = saved; }
+  } restore{options, options};
+#endif
+  for (unsigned workers : {1u, 2u}) {
+#ifdef THREADS_ENABLE
+    options.numOfThreads = workers;
+    options.enableMultithreading = true;
+#endif
+    for (bool layout : {false, true}) {
+      for (int fault : {1, 2}) {
+        SCOPED_TRACE(::testing::Message() << workers << "," << layout << "," << fault);
+        KINSOLInstance instance;
+        uint64_t dimensions[] = {6};
+        int64_t ranges[] = {-2, 4};
+        auto variable = instance.addVariable(1, dimensions, reverseGet, reverseSet, "x");
+        auto equation = instance.addEquation(ranges, 1, "x[3-i]=time+i+3");
+        instance.addVariableAccess(equation, variable, reverseAccess);
+        instance.setTimedResidualFunction(equation, throwingResidual);
+        instance.addTimedJacobianFunction(equation, variable, throwingJacobian, 0, nullptr);
+        if (layout) {
+          ASSERT_TRUE(instance.requestImmutableAccessLayout());
+        }
+        reversedValues.fill(42);
+        callbackFault = fault;
+        callbackThrows = 0;
+        EXPECT_FALSE(instance.solve(2));
+        EXPECT_GT(callbackThrows.load(), 0u);
+        EXPECT_EQ(reversedValues, (std::array<double, 6>{42, 42, 42, 42, 42, 42}));
+        callbackFault = 0;
+        ASSERT_TRUE(instance.solve(3));
+        for (unsigned i = 0; i < 6; ++i)
+          EXPECT_NEAR(reversedValues[i], 9 - i, 1e-11);
+      }
+    }
+  }
+}
+
+TEST(KINSOLTimedCallbacksTest, ScalarBlockExceptionCannotDeclineIntoAnotherBackend) {
+  using Plan = marco::runtime::sundials::kinsol::ScalarBlockPlan;
+#ifdef THREADS_ENABLE
+  auto &options = marco::runtime::multithreading::multithreadingOptions();
+  struct Restore {
+    decltype(options) target;
+    std::remove_reference_t<decltype(options)> saved;
+    ~Restore() { target = saved; }
+  } restore{options, options};
+  options.numOfThreads = 1;
+#endif
+  KINSOLInstance instance;
+  uint64_t dimensions[] = {1};
+  int64_t ranges[] = {0, 1};
+  auto variable = instance.addVariable(1, dimensions, getValue, setValue, "x");
+  auto equation = instance.addEquation(ranges, 1, "x=time");
+  instance.addVariableAccess(equation, variable, singletonAccess);
+  instance.setTimedResidualFunction(equation, timedResidual);
+  instance.addTimedJacobianFunction(equation, variable,
+      +[](double, const int64_t *, const uint64_t *, double, uint64_t,
+          const uint64_t *) -> double {
+        ++callbackThrows;
+        throw std::runtime_error("affine block Jacobian");
+      }, 0, nullptr);
+  Plan::Budget budget;
+  ASSERT_TRUE(instance.requestImmutableAccessLayout());
+  ASSERT_TRUE(instance.requestScalarBlockPlan({{0, 1, true, {{1, 0}}}}, budget));
+  value = -19;
+  callbackThrows = 0;
+  EXPECT_FALSE(instance.solve(2));
+  EXPECT_DOUBLE_EQ(value, -19);
+  EXPECT_EQ(callbackThrows.load(), 1u);
+  // 中文：有外层 owner 的接口传播异常，独立入口则恢复后返回致命失败。
+  // The owner-managed interface propagates; standalone solve restores first.
+  EXPECT_THROW(instance.solveWithStatus(3), std::runtime_error);
+  EXPECT_EQ(callbackThrows.load(), 2u);
 }
 
 TEST(KINSOLTimedCallbacksTest, CallbackReplacementInvalidatesFixedBindings) {

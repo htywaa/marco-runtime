@@ -1,6 +1,12 @@
+// 中文：管理稀疏非线性迭代、当前雅可比分解及缩放后的条件数估计，分别报告回调错误和可重试的数值失败。
+// English: Manage sparse nonlinear iteration, current Jacobian factors and scaled condition estimates. Distinguish callback errors from retryable numerical failures.
 #ifdef SUNDIALS_ENABLE
 
 #include "marco/Runtime/Solvers/KINSOL/SparseNonlinearSystem.h"
+#include "FeedbackBlockAnchor.h"
+#include "SparseConditionFactors.h"
+#include "ComponentPartitionedClosure.h"
+#include "../DimensionlessScaling.h"
 #include "marco/Runtime/Support/MemoryManagement.h"
 #include "marco/Runtime/Simulation/Options.h"
 #include <algorithm>
@@ -112,6 +118,7 @@ SparseNonlinearSystem::ConditionEstimate estimateDenseCondition(
     result.maximumPivot = std::max(result.maximumPivot, pivotMagnitude);
     ++result.rank;
     for (uint64_t row = column + 1; row < size; ++row) {
+      if (lu[row * size + column]==0 && std::isfinite(lu[column * size + column])) continue;
       lu[row * size + column] /= lu[column * size + column];
       for (uint64_t j = column + 1; j < size; ++j) {
         lu[row * size + j] -=
@@ -121,7 +128,7 @@ SparseNonlinearSystem::ConditionEstimate estimateDenseCondition(
   }
 
   double inverseOneNorm = 0;
-  if (size <= 16) {
+  if (size <= smallInverseColumnLimit) {
     // 中文：共同求解独立逆矩阵列：每列前代/回代与求和顺序仍和原实现一致，只交错独立右端项。
     //       不同查询间不复用 condition、主元阈值或数值结果，实例额外 scratch 限为 2×16×16 个 double。
     // Solve the independent inverse columns together. Each individual column
@@ -199,6 +206,16 @@ SparseNonlinearSystem::ConditionEstimate estimateDenseCondition(
 }
 
 } // namespace
+
+bool smallBlockInverse(const std::vector<double> &matrix, uint64_t size,
+                       SmallInverseWorkspace &w) {
+  if (!size || size > smallInverseColumnLimit || matrix.size() != size * size)
+    return false;
+  const auto result = estimateDenseCondition(matrix, size, w.lu, w.permutation,
+                                             w.rhs, w.forward, w.inverse);
+  return result.rank == size && !result.rankDeficient &&
+         std::isfinite(result.oneNormCondition);
+}
 
 SparseNonlinearSystem::SparseNonlinearSystem(
     Configuration configuration, ResidualCallback residualCallback,
@@ -338,13 +355,31 @@ bool SparseNonlinearSystem::initialize() {
 #else
   linearSolver = SUNLinSol_KLU(variablesVector, sparseMatrix);
 #endif
-  if (linearSolver == nullptr ||
-      KINSetLinearSolver(memory, linearSolver, sparseMatrix) != KINLS_SUCCESS ||
+  if (linearSolver == nullptr)
+    return false;
+  // 中文：不同物理量的单位相差很大，首次分解须选取列内最大幅值主元；复用不改变稀疏模式或原残差检查。
+  // These Jacobians mix physical variables with widely different units.
+  // A fresh factor must select a largest column pivot before any refactor
+  // reuses it. The sparsity pattern and original residual checks are unchanged.
+  auto *pivotControl = SUNLinSol_KLUGetCommon(linearSolver);
+  if (!pivotControl)
+    return false;
+  pivotControl->tol = 1.0;
+  if (KINSetLinearSolver(memory, linearSolver, sparseMatrix) != KINLS_SUCCESS ||
       KINSetJacFn(memory, jacobianBridge) != KIN_SUCCESS) {
     return false;
   }
 
   initialized = true;
+  return true;
+}
+
+bool SparseNonlinearSystem::setFunctionNormTolerance(realtype tolerance) {
+  if (!(tolerance > 0) || !std::isfinite(tolerance))
+    return false;
+  if (memory && KINSetFuncNormTol(memory, tolerance) != KIN_SUCCESS)
+    return false;
+  configuration.functionNormTolerance = tolerance;
   return true;
 }
 
@@ -369,9 +404,12 @@ SparseNonlinearSystem::solve(realtype time) {
   }
   currentTime = time;
   callbackFailed = false;
+  callbackException = nullptr;
   lastSolveFlag = KINSol(memory, variablesVector,
                          configuration.lineSearch ? KIN_LINESEARCH : KIN_NONE,
                          variableScaleVector, residualScaleVector);
+  if (callbackException)
+    std::rethrow_exception(callbackException);
   // 中文：KINSol 每次调用重置该计数；减去前一次求解值会漏记重复局部闭包的迭代。
   // KINSol resets this counter on each invocation. Subtracting the previous
   // solve's count silently loses iterations in repeated local closures.
@@ -407,6 +445,7 @@ SparseNonlinearSystem::evaluateJacobianImpl(
     return FactorizationStatus::Success;
   currentTime = time;
   callbackFailed = false;
+  callbackException = nullptr;
   if (factorResidualVector == nullptr) {
     factorResidualVector = N_VClone(variablesVector);
   }
@@ -433,6 +472,8 @@ SparseNonlinearSystem::evaluateJacobianImpl(
                                             sparseMatrix, this, nullptr,
                                             nullptr)
                            : KIN_SYSFUNC_FAIL;
+  if (callbackException)
+    std::rethrow_exception(callbackException);
   return jacobianResult == KIN_SUCCESS && !callbackFailed
              ? FactorizationStatus::Success
              : FactorizationStatus::EvaluationFailure;
@@ -461,6 +502,11 @@ SparseNonlinearSystem::factorizeImpl(
   auto evaluated = evaluateJacobianImpl(time, residuals);
   if (evaluated != FactorizationStatus::Success || configuration.size == 0)
     return evaluated;
+  return setupEvaluated();
+}
+
+SparseNonlinearSystem::FactorizationStatus
+SparseNonlinearSystem::setupEvaluated() {
   if (SUNLinSolSetup(linearSolver, sparseMatrix) == SUNLS_SUCCESS) {
     explicitFactorizationValid = true;
     return FactorizationStatus::Success;
@@ -573,7 +619,7 @@ bool SparseNonlinearSystem::setScalingFromVariableNominals(
       uint64_t column = static_cast<uint64_t>(columnIndices[entry]);
       rowMagnitude += std::abs(matrixValues[entry]) * variableNominals[column];
     }
-    residualScale[row] = 1.0 / std::max(1.0, rowMagnitude);
+    residualScale[row] = scaling::inverseRowNorm(rowMagnitude);
   }
   return setScaling(variableScale, residualScale);
 }
@@ -644,12 +690,50 @@ bool SparseNonlinearSystem::estimateScaledSubmatrixCondition(
     const std::vector<uint64_t> &rows,
     const std::vector<uint64_t> &columns, ConditionEstimate &estimate,
     uint64_t denseLimit) const {
+  if (sparseMatrix == nullptr || currentVariableScale.size() != configuration.size ||
+      currentResidualScale.size() != configuration.size) return false;
+  ScaledJacobianView view{configuration.size,
+      static_cast<uint64_t>(SUNSparseMatrix_IndexPointers(sparseMatrix)[configuration.size]),
+      SUNSparseMatrix_IndexPointers(sparseMatrix), SUNSparseMatrix_IndexValues(sparseMatrix),
+      SUNSparseMatrix_Data(sparseMatrix), currentVariableScale.data(), currentResidualScale.data()};
+  return estimateScaledSubmatrixConditionImpl(view,rows,columns,estimate,denseLimit);
+}
+
+bool SparseNonlinearSystem::estimateScaledSubmatrixCondition(
+    const ScaledJacobianView &view, const std::vector<uint64_t> &rows,
+    const std::vector<uint64_t> &columns, ConditionEstimate &estimate,
+    uint64_t denseLimit) const {
+  estimate={};
+  if (!initialized || !view.rowPointers || !view.variableScale || !view.residualScale ||
+      (view.nonZeros && (!view.columnIndices || !view.values)) ||
+      view.size>static_cast<uint64_t>(std::numeric_limits<sunindextype>::max()) ||
+      view.nonZeros>static_cast<uint64_t>(std::numeric_limits<sunindextype>::max()) ||
+      view.rowPointers[0]!=0 || view.rowPointers[view.size]!=static_cast<sunindextype>(view.nonZeros))
+    return false;
+  for (uint64_t row=0;row<view.size;++row) {
+    if (view.rowPointers[row]<0 || view.rowPointers[row]>view.rowPointers[row+1] ||
+        view.rowPointers[row+1]>static_cast<sunindextype>(view.nonZeros) ||
+        !(view.variableScale[row]>0) || !std::isfinite(view.variableScale[row]) ||
+        !(view.residualScale[row]>0) || !std::isfinite(view.residualScale[row])) return false;
+    sunindextype previous=-1;
+    for (sunindextype k=view.rowPointers[row];k<view.rowPointers[row+1];++k) {
+      if (view.columnIndices[k]<=previous || view.columnIndices[k]<0 ||
+          static_cast<uint64_t>(view.columnIndices[k])>=view.size || !std::isfinite(view.values[k]))
+        return false;
+      previous=view.columnIndices[k];
+    }
+  }
+  return estimateScaledSubmatrixConditionImpl(view,rows,columns,estimate,denseLimit);
+}
+
+bool SparseNonlinearSystem::estimateScaledSubmatrixConditionImpl(
+    const ScaledJacobianView &view, const std::vector<uint64_t> &rows,
+    const std::vector<uint64_t> &columns, ConditionEstimate &estimate,
+    uint64_t denseLimit) const {
   PassiveScope observation(statistics.conditions,
                            statistics.conditionNanoseconds);
   estimate = {};
-  if (rows.size() != columns.size() || sparseMatrix == nullptr ||
-      currentVariableScale.size() != configuration.size ||
-      currentResidualScale.size() != configuration.size) {
+  if (rows.size() != columns.size()) {
     return false;
   }
   const uint64_t size = rows.size();
@@ -662,24 +746,22 @@ bool SparseNonlinearSystem::estimateScaledSubmatrixCondition(
   auto &workspace = conditionWorkspace;
   auto &localColumns = workspace.localColumns;
   auto &localRows = workspace.localRows;
-  localColumns.assign(configuration.size, -1);
-  localRows.assign(configuration.size, false);
+  localColumns.assign(view.size, -1);
+  localRows.assign(view.size, false);
   for (uint64_t i = 0; i < size; ++i) {
-    if (rows[i] >= configuration.size || columns[i] >= configuration.size ||
+    if (rows[i] >= view.size || columns[i] >= view.size ||
         localRows[rows[i]] || localColumns[columns[i]] >= 0 ||
-        !(currentVariableScale[columns[i]] > 0) ||
-        !(currentResidualScale[rows[i]] > 0)) {
+        !(view.variableScale[columns[i]] > 0) ||
+        !(view.residualScale[rows[i]] > 0)) {
       return false;
     }
     localRows[rows[i]] = true;
     localColumns[columns[i]] = static_cast<int64_t>(i);
   }
 
-  const sunindextype *rowPointers =
-      SUNSparseMatrix_IndexPointers(sparseMatrix);
-  const sunindextype *columnIndices =
-      SUNSparseMatrix_IndexValues(sparseMatrix);
-  const realtype *matrixValues = SUNSparseMatrix_Data(sparseMatrix);
+  const sunindextype *rowPointers = view.rowPointers;
+  const sunindextype *columnIndices = view.columnIndices;
+  const realtype *matrixValues = view.values;
 
   // 中文：小块精确估计，大块直接在抽取出的稀疏 CSC 上使用 KLU 的 rcond/condest；
   // 两条路径都只观察请求的 component 子矩阵。
@@ -687,6 +769,50 @@ bool SparseNonlinearSystem::estimateScaledSubmatrixCondition(
   // KLU rcond/condest on an extracted sparse CSC matrix. Both paths inspect only
   // the requested component submatrix.
   if (size <= denseLimit) {
+    // 中文：结构对角子矩阵可直接估计条件数，保持原行列序、秩阈值、主元范围和范数舍入，只读取所选坐标。
+    // A structural diagonal submatrix needs neither elimination nor n
+    // inverse solves. Preserve the dense estimator's row/column order,
+    // rank cutoff, leading pivot range and two rounded norm operations.
+    // Entries outside the selected chart are not inputs to this estimate.
+    auto &diagonal = workspace.rhs;
+    diagonal.resize(size);
+    bool direct = true;
+    double norm = 0;
+    for (uint64_t i=0; i<size && direct; ++i) {
+      const auto r=rows[i];
+      bool found=false;
+      for (auto p=rowPointers[r]; p<rowPointers[r+1]; ++p) {
+        const auto c=columnIndices[p];
+        if (localColumns[c]<0) continue;
+        if (found || c!=static_cast<sunindextype>(columns[i])) {direct=false;break;}
+        const auto a=std::abs(view.residualScale[r]*matrixValues[p]/view.variableScale[c]);
+        if (!std::isfinite(a)) {direct=false;break;}
+        diagonal[i]=a;
+        norm=std::max(norm,a);
+        found=true;
+      }
+      direct = direct && found;
+    }
+    if (direct) {
+      const double threshold=100*std::numeric_limits<double>::epsilon()*std::max(1.,norm);
+      double inverse=0;
+      estimate.minimumPivot=std::numeric_limits<double>::infinity();
+      for (double a : diagonal) {
+        if (a<=threshold) {
+          estimate.rankDeficient=true;
+          estimate.oneNormCondition=std::numeric_limits<double>::infinity();
+          if (!estimate.rank) estimate.minimumPivot=0;
+          return true;
+        }
+        ++estimate.rank;
+        estimate.minimumPivot=std::min(estimate.minimumPivot,a);
+        estimate.maximumPivot=std::max(estimate.maximumPivot,a);
+        inverse=std::max(inverse,1.0/a);
+      }
+      estimate.oneNormCondition=norm*inverse;
+      estimate.reciprocalCondition=estimate.oneNormCondition>0 ? 1.0/estimate.oneNormCondition : 1;
+      return true;
+    }
     auto &dense = workspace.dense;
     dense.assign(size * size, 0);
     for (uint64_t localRow = 0; localRow < size; ++localRow) {
@@ -699,8 +825,8 @@ bool SparseNonlinearSystem::estimateScaledSubmatrixCondition(
           continue;
         }
         dense[localRow * size + static_cast<uint64_t>(localColumn)] =
-            currentResidualScale[row] * matrixValues[entry] /
-            currentVariableScale[column];
+            view.residualScale[row] * matrixValues[entry] /
+            view.variableScale[column];
       }
     }
     estimate = estimateDenseCondition(dense, size, workspace.lu,
@@ -709,11 +835,15 @@ bool SparseNonlinearSystem::estimateScaledSubmatrixCondition(
     return true;
   }
 
-  struct Entry {
-    sunindextype row;
-    double value;
-  };
-  std::vector<std::vector<Entry>> columnEntries(size);
+  // 中文：按局部行序先计数再填充连续 CSC，即使坐标经过置换也保留原舍入值和数值零处理规则。
+  // Rows arrive in increasing *local* order, even for a permuted chart.
+  // Count the extracted CSC, then write to the solver's own contiguous
+  // storage. Keep the same rounded coefficients and numerical zero policy.
+  if (!sparseCondition)
+    sparseCondition = std::make_unique<ConditionFactors>();
+  auto &csc = *sparseCondition;
+  auto &cursor = csc.cursor;
+  cursor.assign(size, 0);
   double infinityNorm = 0;
   for (uint64_t localRow = 0; localRow < size; ++localRow) {
     uint64_t row = rows[localRow];
@@ -725,25 +855,18 @@ bool SparseNonlinearSystem::estimateScaledSubmatrixCondition(
       if (localColumn < 0) {
         continue;
       }
-      double value = currentResidualScale[row] * matrixValues[entry] /
-                     currentVariableScale[column];
+      double value = view.residualScale[row] * matrixValues[entry] /
+                     view.variableScale[column];
       if (value == 0) {
         continue;
       }
-      columnEntries[static_cast<uint64_t>(localColumn)].push_back(
-          {static_cast<sunindextype>(localRow), value});
+      ++cursor[static_cast<uint64_t>(localColumn)];
       rowMagnitude += std::abs(value);
     }
     infinityNorm = std::max(infinityNorm, rowMagnitude);
   }
   uint64_t nonZeros = 0;
-  for (auto &entries : columnEntries) {
-    std::sort(entries.begin(), entries.end(),
-              [](const Entry &left, const Entry &right) {
-                return left.row < right.row;
-              });
-    nonZeros += entries.size();
-  }
+  for (auto count : cursor) nonZeros += count;
   if (nonZeros == 0) {
     estimate.rankDeficient = true;
     estimate.oneNormCondition = std::numeric_limits<double>::infinity();
@@ -751,94 +874,41 @@ bool SparseNonlinearSystem::estimateScaledSubmatrixCondition(
     return true;
   }
 
-#if SUNDIALS_VERSION_MAJOR >= 6
-  SUNMatrix conditionMatrix =
-      SUNSparseMatrix(size, size, nonZeros, CSC_MAT, context);
-  N_Vector workVector = N_VNew_Serial(size, context);
-#else
-  SUNMatrix conditionMatrix = SUNSparseMatrix(size, size, nonZeros, CSC_MAT);
-  N_Vector workVector = N_VNew_Serial(size);
-#endif
-  if (conditionMatrix == nullptr || workVector == nullptr) {
-    if (conditionMatrix != nullptr) {
-      SUNMatDestroy(conditionMatrix);
-    }
-    if (workVector != nullptr) {
-      N_VDestroy(workVector);
-    }
-    return false;
-  }
-  sunindextype *conditionPointers =
-      SUNSparseMatrix_IndexPointers(conditionMatrix);
-  sunindextype *conditionRows = SUNSparseMatrix_IndexValues(conditionMatrix);
-  realtype *conditionValues = SUNSparseMatrix_Data(conditionMatrix);
+  csc.ptr.resize(size + 1);
+  csc.row.resize(nonZeros);
+  csc.values.resize(nonZeros);
+  auto *conditionPointers = csc.ptr.data();
+  auto *conditionRows = csc.row.data();
+  auto *conditionValues = csc.values.data();
   sunindextype offset = 0;
   conditionPointers[0] = 0;
   for (uint64_t column = 0; column < size; ++column) {
-    for (const Entry &entry : columnEntries[column]) {
-      conditionRows[offset] = entry.row;
-      conditionValues[offset] = entry.value;
-      ++offset;
-    }
+    auto count=cursor[column];
+    cursor[column]=offset;
+    offset+=count;
     conditionPointers[column + 1] = offset;
   }
-
-#if SUNDIALS_VERSION_MAJOR >= 6
-  SUNLinearSolver conditionSolver =
-      SUNLinSol_KLU(workVector, conditionMatrix, context);
-#else
-  SUNLinearSolver conditionSolver = SUNLinSol_KLU(workVector, conditionMatrix);
-#endif
-  if (conditionSolver == nullptr) {
-    N_VDestroy(workVector);
-    SUNMatDestroy(conditionMatrix);
-    return false;
-  }
-
-  estimate.sparseEstimator = true;
-  int setupResult = SUNLinSolSetup(conditionSolver, conditionMatrix);
-  sun_klu_common *common = SUNLinSol_KLUGetCommon(conditionSolver);
-  bool certificateAvailable = true;
-  if (setupResult != SUNLS_SUCCESS || common == nullptr) {
-    certificateAvailable = common && common->status == KLU_SINGULAR;
-    if (certificateAvailable) {
-      estimate.rank = common->numerical_rank < 0
-                          ? 0
-                          : static_cast<uint64_t>(common->numerical_rank);
-      estimate.rankDeficient = true;
-      estimate.oneNormCondition = std::numeric_limits<double>::infinity();
+  for (uint64_t localRow=0;localRow<size;++localRow) {
+    const auto row=rows[localRow];
+    for (auto entry=rowPointers[row];entry<rowPointers[row+1];++entry) {
+      const auto column=columnIndices[entry];
+      const auto dst=localColumns[column];
+      if (dst<0) continue;
+      const double scaled=view.residualScale[row]*matrixValues[entry]/view.variableScale[column];
+      if (!std::isfinite(scaled)) return false;
+      if (scaled==0) continue;
+      const auto pos=cursor[dst]++;
+      conditionRows[pos]=static_cast<sunindextype>(localRow);
+      conditionValues[pos]=scaled;
     }
-  } else {
-    sun_klu_symbolic *symbolic = SUNLinSol_KLUGetSymbolic(conditionSolver);
-    sun_klu_numeric *numeric = SUNLinSol_KLUGetNumeric(conditionSolver);
-    int reciprocalResult =
-        symbolic != nullptr && numeric != nullptr
-            ? sun_klu_rcond(symbolic, numeric, common)
-            : 0;
-    int conditionResult =
-        symbolic != nullptr && numeric != nullptr
-            ? sun_klu_condest(conditionPointers, conditionValues, symbolic,
-                              numeric, common)
-            : 0;
-    estimate.rank = common->numerical_rank < 0
-                        ? size
-                        : static_cast<uint64_t>(common->numerical_rank);
-    estimate.reciprocalCondition =
-        reciprocalResult != 0 ? common->rcond : 0;
-    estimate.oneNormCondition =
-        conditionResult != 0 && std::isfinite(common->condest)
-            ? common->condest
-            : (common->rcond > 0 ? 1.0 / common->rcond
-                                 : std::numeric_limits<double>::infinity());
-    double rankTolerance = 100 * std::numeric_limits<double>::epsilon() *
-                           std::max(1.0, infinityNorm);
-    estimate.rankDeficient =
-        estimate.rank < size || !(estimate.reciprocalCondition > rankTolerance);
   }
-  SUNLinSolFree(conditionSolver);
-  N_VDestroy(workVector);
-  SUNMatDestroy(conditionMatrix);
-  return certificateAvailable;
+
+  if (size<=32768 && size>=32 && std::fegetround()==FE_TONEAREST) {
+    ComponentPartitionedClosure split;
+    if (split.build(size,csc.ptr,csc.row,csc.values) &&
+        split.condition(csc,infinityNorm,estimate)) return true;
+  }
+  return csc.estimate(infinityNorm, estimate);
 }
 
 int SparseNonlinearSystem::residualBridge(N_Vector variables,
@@ -852,7 +922,15 @@ int SparseNonlinearSystem::residualBridge(N_Vector variables,
   auto *system = static_cast<SparseNonlinearSystem *>(userData);
   if (simulation::getOptions().profiling)
     ++system->statistics.residuals;
-  int result = system->residualCallback(variables, residuals);
+  int result = KIN_SYSFUNC_FAIL;
+  try {
+    result = system->residualCallback(variables, residuals);
+  } catch (...) {
+    // 中文：不能让 C++ 异常穿过 C 求解器，也不能把它当成数值不收敛。
+    // Never unwind through the C solver or classify an exception as numerical
+    // nonconvergence. The outer C++ call rethrows after SUNDIALS returns.
+    system->callbackException = std::current_exception();
+  }
   system->observeResidual(residuals, result);
   return result;
 }
@@ -878,7 +956,7 @@ void SparseNonlinearSystem::observeResidual(N_Vector residuals, int result) {
           std::max(observation.scaledMaximumNorm, scaled);
     }
   }
-  if (result != KIN_SUCCESS) {
+  if (result < KIN_SUCCESS) {
     callbackFailed = true;
   }
 }
@@ -889,8 +967,13 @@ int SparseNonlinearSystem::jacobianBridge(
   auto *system = static_cast<SparseNonlinearSystem *>(userData);
   if (simulation::getOptions().profiling)
     ++system->statistics.jacobians;
-  int result = system->jacobianCallback(variables, residuals, jacobian);
-  if (result != KIN_SUCCESS) {
+  int result = KIN_SYSFUNC_FAIL;
+  try {
+    result = system->jacobianCallback(variables, residuals, jacobian);
+  } catch (...) {
+    system->callbackException = std::current_exception();
+  }
+  if (result < KIN_SUCCESS) {
     system->callbackFailed = true;
   }
   return result;
@@ -942,8 +1025,12 @@ SparseNonlinearSystem::classifySolveFlag(int flag, bool callbackFailed) {
   // 中文：KIN_STEP_LT_STPTOL 只证明步长小，不证明残差收敛；保留失败迭代点给 IDA 健康检查和回滚。
   // KIN_STEP_LT_STPTOL only certifies a small step, not a converged residual.
   // Preserve the failed iterate for IDA's health inspection and rollback.
+  // A positive system/Jacobian callback can be recovered within KINSOL, or
+  // rejected by an enclosing trial policy. FIRST/REPTD_SYSFUNC_ERR preserve
+  // that numeric identity; they never mean the callback returned a negative
+  // error. Actual exceptions/negative callbacks remain fatal above.
+  // 中文：正回调值及其首次／重复失败保持数值可恢复身份；异常／负值仍致命。
   if (callbackFailed || flag == KIN_SYSFUNC_FAIL ||
-      flag == KIN_FIRST_SYSFUNC_ERR || flag == KIN_REPTD_SYSFUNC_ERR ||
       flag == KIN_ILL_INPUT || flag == KIN_MEM_FAIL ||
       flag == KIN_VECTOROP_ERR || flag == KIN_CONTEXT_ERR) {
     return SolveStatus::FatalFailure;

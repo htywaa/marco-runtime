@@ -1,11 +1,13 @@
 #include "marco/Runtime/Multithreading/Options.h"
 #include "marco/Runtime/Solvers/IDA/Instance.h"
 #include "marco/Runtime/Solvers/IDA/Options.h"
+#include "../lib/Solvers/IDA/IntegrationScatter.h"
 #include "gtest/gtest.h"
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
@@ -173,6 +175,210 @@ struct MatrixInput {
   }
 };
 } // namespace
+
+namespace {
+// 中文：局部 z=x² 与组外残差 x'+3z=0。组外消费者不是该组的方程 owner，
+// 但其真实 Jacobian 必须包含 Schur 项 6x，不能只剩显式的 alpha。
+// A local z=x² feeds the unowned outer residual x'+3z=0. Its Jacobian must
+// contain the Schur contribution 6x, not only the explicit alpha term.
+double localSquare(double, const int64_t *) { return a - x[0] * x[0]; }
+double localSquareJX(double, const int64_t *, const uint64_t *, double,
+                     uint64_t, const uint64_t *) { return -2 * x[0]; }
+double outerLocalConsumer(double, const int64_t *) { return xp[0] + 3 * a; }
+double outerLocalConsumerJX(double, const int64_t *, const uint64_t *, double alpha,
+                            uint64_t, const uint64_t *) { return alpha; }
+
+void prepareUnownedOuterConsumer(IDAInstance &instance,
+                                bool registerOuterLocalJacobian = true,
+                                uint64_t outerSeedSize = 0,
+                                uint64_t innerSeedSize = 0) {
+  uint64_t one[] = {1};
+  int64_t range[] = {0, 1};
+  auto state = instance.addStateVariable(1, one, getX, setX, getXP, setXP, "x");
+  auto local = instance.addAlgebraicVariable(1, one, getA, setA, "z");
+  auto inner = instance.addEquation(range, 1, "z=x*x");
+  auto outer = instance.addEquation(range, 1, "der(x)+3*z=0");
+  for (auto equation : {inner, outer}) {
+    instance.addVariableAccess(equation, state, scalarAccess);
+    instance.addVariableAccess(equation, local, scalarAccess);
+  }
+  instance.setResidualFunction(inner, localSquare);
+  instance.setResidualFunction(outer, outerLocalConsumer);
+  instance.addJacobianFunction(inner, state, localSquareJX,
+      innerSeedSize ? 1 : 0, innerSeedSize ? &innerSeedSize : nullptr);
+  instance.addJacobianFunction(inner, local, unit, 0, nullptr);
+  instance.addJacobianFunction(outer, state, outerLocalConsumerJX, 0, nullptr);
+  if (registerOuterLocalJacobian)
+    instance.addJacobianFunction(outer, local, ja,
+        outerSeedSize ? 1 : 0, outerSeedSize ? &outerSeedSize : nullptr);
+  instance.registerConstraintComponent(1);
+  instance.registerConstraintComponentRoleOwnership(1, "position", 1, 1);
+  instance.registerConstraintVariable(1, local, "dependent", "z");
+  instance.registerConstraintEquation(1, inner, "position", 0, "z");
+  instance.registerSolverExecutionGroup(1, "constraint", "implicit_closure", 1);
+  instance.registerSolverExecutionGroupCertificate(1, 0, 0, 1, 1);
+  instance.registerSolverExecutionGroupMember(1, 1);
+  instance.enableConstraintComponentExecution(1);
+  instance.registerConstraintVariableExecution(1, local, "local");
+  instance.registerConstraintEquationExecution(1, inner, "local");
+  instance.setEndTime(.2);
+  instance.setTimeStep(.02);
+}
+} // namespace
+
+TEST(IDABatchJacobianTest, LocalSchurReachesUnownedOuterResidual) {
+  Guard guard;
+  x[0] = .5;
+  xp[0] = -.75;
+  a = .25;
+  IDAInstance instance;
+  prepareUnownedOuterConsumer(instance);
+  ASSERT_TRUE(instance.calcIC());
+  MatrixInput input(1, 1);
+  for (double value : {.2, .7, -1.3}) {
+    N_VGetArrayPointer(input.y)[0] = value;
+    N_VGetArrayPointer(input.yp)[0] = .4;
+    ASSERT_EQ(IDAInstance::residualFunction(.125, input.y, input.yp,
+                                          input.r, &instance), 0);
+    EXPECT_NEAR(N_VGetArrayPointer(input.r)[0], .4 + 3 * value * value, 1e-12);
+    EXPECT_NEAR(a, value * value, 1e-12);
+    for (double alpha : {-3., 0., 1., 17.}) {
+      ASSERT_EQ(IDAInstance::jacobianMatrix(.125, alpha, input.y, input.yp,
+          input.r, input.matrix, &instance, nullptr, nullptr, nullptr), 0);
+      ASSERT_EQ(SUNSparseMatrix_IndexPointers(input.matrix)[1], 1);
+      EXPECT_EQ(SUNSparseMatrix_IndexValues(input.matrix)[0], 0);
+      EXPECT_NEAR(SUNSparseMatrix_Data(input.matrix)[0],
+                  alpha + 6 * value, 1e-12);
+    }
+  }
+}
+
+// C2 local rows and local seeds have no outer offsets. The batch supplies
+// alpha only. The real implicit response must still contribute 6*x.
+TEST(IDABatchJacobianTest, BatchAndLocalSchurComposeOnCurrentOuterRows) {
+  for (unsigned workers : {1u, 8u}) {
+    for (bool localSeed : {false, true}) {
+      Guard guard(workers);
+      x[0] = .5;
+      xp[0] = -.75;
+      a = .25;
+      IDAInstance instance;
+      prepareUnownedOuterConsumer(instance);
+      uint64_t variables[] = {0, 1};
+      auto unreachable = +[](double, double *, uint64_t) -> int32_t {
+        ADD_FAILURE() << "private row entered outer batch";
+        return -1;
+      };
+      auto direct = +[](double, double alpha, const double *d,
+                        const uint64_t *offsets, double *out, uint64_t n) -> int32_t {
+        if (n != 1 || offsets[0] != 0) return -1;
+        ++batchCalls;
+        *out = alpha * d[0];
+        return 0;
+      };
+      auto residual = +[](double, double *out, uint64_t n) -> int32_t {
+        if (n != 1) return -1;
+        ++baselineCalls;
+        *out = xp[0] + 3 * a;
+        return 0;
+      };
+      ASSERT_TRUE(instance.setBatchResidualFunctionV1(0, 1, unreachable));
+      ASSERT_TRUE(instance.setBatchResidualFunctionV1(1, 1, residual));
+      ASSERT_TRUE(instance.setBatchTangentFunctionV2(0, 1, direct, 1, variables));
+      ASSERT_TRUE(instance.setBatchTangentFunctionV2(1, 1, direct,
+                                                    localSeed ? 2 : 1, variables));
+      ASSERT_TRUE(instance.calcIC());
+      batchCalls = baselineCalls = 0;
+      MatrixInput input(1, 1);
+      for (double value : {.2, -.7}) {
+        N_VGetArrayPointer(input.y)[0] = value;
+        N_VGetArrayPointer(input.yp)[0] = .4;
+        ASSERT_EQ(IDAInstance::residualFunction(.125, input.y, input.yp,
+                                                input.r, &instance), 0);
+        EXPECT_NEAR(N_VGetArrayPointer(input.r)[0], .4 + 3 * value * value, 1e-12);
+        ASSERT_EQ(IDAInstance::jacobianMatrix(.125, 3., input.y, input.yp,
+            input.r, input.matrix, &instance, nullptr, nullptr, nullptr), 0);
+        EXPECT_NEAR(SUNSparseMatrix_Data(input.matrix)[0], 3 + 6 * value, 1e-12);
+      }
+      EXPECT_EQ(baselineCalls, 2u);
+      EXPECT_EQ(batchCalls, localSeed ? 0u : 2u);
+    }
+  }
+}
+
+TEST(IDABatchJacobianTest, UnownedOuterConsumerTrajectoryAndFailure) {
+  for (unsigned workers : {1u, 2u}) {
+    for (bool noBudget : {false, true}) {
+      Guard guard(workers, noBudget);
+      getOptions().absoluteTolerance = getOptions().relativeTolerance = 1e-12;
+      x[0] = .5;
+      xp[0] = -.75;
+      a = .25;
+      IDAInstance instance;
+      prepareUnownedOuterConsumer(instance);
+      ASSERT_TRUE(instance.calcIC());
+      for (unsigned i = 1; i <= 10; ++i) {
+        ASSERT_TRUE(instance.step());
+        const double time = .02 * i;
+        EXPECT_NEAR(instance.getCurrentTime(), time, 1e-15);
+        EXPECT_NEAR(x[0], .5 / (1 + 1.5 * time), 2e-10);
+        EXPECT_NEAR(a, x[0] * x[0], 1e-12);
+        EXPECT_NEAR(xp[0] + 3 * a, 0, 2e-10);
+      }
+    }
+  }
+  {
+    Guard guard(1);
+    x[0] = .5;
+    xp[0] = -.75;
+    a = .25;
+    IDAInstance instance;
+    prepareUnownedOuterConsumer(instance, false);
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE(instance.initialize());
+    auto diagnostic = testing::internal::GetCapturedStderr();
+    EXPECT_NE(diagnostic.find("missing_cross_group_outer_jacobian_callback"),
+              std::string::npos);
+    EXPECT_DOUBLE_EQ(x[0], .5);
+    EXPECT_DOUBLE_EQ(xp[0], -.75);
+    EXPECT_DOUBLE_EQ(a, .25);
+  }
+}
+
+TEST(IDABatchJacobianTest, RequiredSeedOverflowFailsBeforeAllocationOrPublication) {
+  Guard guard(1, true);
+  x[0] = .5;
+  xp[0] = -.75;
+  a = .25;
+  IDAInstance instance;
+  prepareUnownedOuterConsumer(instance, true, std::numeric_limits<uint64_t>::max());
+  testing::internal::CaptureStderr();
+  EXPECT_FALSE(instance.initialize());
+  const auto diagnostic = testing::internal::GetCapturedStderr();
+  EXPECT_NE(diagnostic.find("outer_jacobian_seed_resource_failure"), std::string::npos);
+  EXPECT_DOUBLE_EQ(x[0], .5);
+  EXPECT_DOUBLE_EQ(xp[0], -.75);
+  EXPECT_DOUBLE_EQ(a, .25);
+}
+
+TEST(IDABatchJacobianTest, InitializationRetryDoesNotReuseSeedIdsFromRetiredPool) {
+  Guard guard(1, true);
+  getOptions().absoluteTolerance = getOptions().relativeTolerance = 1e-12;
+  x[0] = .5;
+  xp[0] = -.75;
+  a = .25;
+  IDAInstance instance;
+  prepareUnownedOuterConsumer(instance, false, 0, 1);
+  testing::internal::CaptureStderr();
+  EXPECT_FALSE(instance.initialize());
+  const auto diagnostic = testing::internal::GetCapturedStderr();
+  EXPECT_NE(diagnostic.find("missing_cross_group_outer_jacobian_callback"), std::string::npos);
+  instance.addJacobianFunction(1, 1, ja, 0, nullptr);
+  ASSERT_TRUE(instance.calcIC());
+  ASSERT_TRUE(instance.step());
+  EXPECT_NEAR(x[0], .5 / (1 + 1.5 * .02), 2e-10);
+  EXPECT_NEAR(a, x[0] * x[0], 1e-12);
+}
 
 namespace {
 int32_t tangent(double, double alpha, const double *direction,
@@ -364,7 +570,7 @@ TEST(IDABatchJacobianTest, PreparedV3SharesOnlyMatchingLayoutWithinOneCallback) 
 }
 
 TEST(IDABatchJacobianTest, PureTangentV2HasNoBaselineAndFreshCompleteMatrix) {
-  for (unsigned workers : {1u, 2u}) {
+  for (unsigned workers : {1u, 2u, 8u}) {
     Guard guard(workers);
     IDAInstance instance;
     auto eq = prepare(instance);
@@ -377,13 +583,6 @@ TEST(IDABatchJacobianTest, PureTangentV2HasNoBaselineAndFreshCompleteMatrix) {
       input.check(alpha);
     }
     EXPECT_EQ(baselineCalls, 0u);
-#ifdef THREADS_ENABLE
-    if (workers != 1) {
-      EXPECT_EQ(batchCalls, 0u);
-      EXPECT_GT(scalarCalls, 0u);
-      continue;
-    }
-#endif
     EXPECT_GT(batchCalls, 0u);
     EXPECT_EQ(scalarCalls, 0u);
     failBatch = -1;
@@ -420,7 +619,7 @@ TEST(IDABatchJacobianTest, PureTangentBudgetFallbackAndStaleBinding) {
 }
 
 TEST(IDABatchJacobianTest, CompleteMatrixAndFreshStateDerivativeDirections) {
-  for (unsigned workers : {1u, 2u}) {
+  for (unsigned workers : {1u, 2u, 8u}) {
     Guard guard(workers);
     IDAInstance instance;
     auto eq = prepare(instance);
@@ -432,13 +631,6 @@ TEST(IDABatchJacobianTest, CompleteMatrixAndFreshStateDerivativeDirections) {
       ASSERT_EQ(input.evaluate(instance, alpha, alpha * .125), 0);
       input.check(alpha);
     }
-#ifdef THREADS_ENABLE
-    if (workers != 1) {
-      EXPECT_EQ(batchCalls, 0u);
-      EXPECT_GT(scalarCalls, 0u);
-      continue;
-    }
-#endif
     EXPECT_EQ(baselineCalls, 4u);
     EXPECT_GT(batchCalls, baselineCalls);
     EXPECT_EQ(scalarCalls, 0u);
@@ -508,6 +700,31 @@ double completeSparseJ(double t, const int64_t *row, const uint64_t *column,
   return j(t, row, column, alpha, pool, seeds);
 }
 int32_t invalidSupport(uint64_t, uint64_t) { return -1; }
+}
+
+TEST(IDABatchJacobianTest, PrivateCSCNumericHolesMustReopen) {
+  namespace csc=marco::runtime::sundials::ida::integration;
+  using Row=std::vector<std::pair<int,double>>;
+  std::vector<Row> rows{{{0,2.},{1,-0.},{2,0.}},{{1,1.}},{{2,3.}}};
+  std::vector<int> starts(4),slots(5);
+  int p[4]{},i[5]{};
+  double x[5]{};
+  auto fill=[&](){return csc::fill(rows,starts,slots,p,i,x);};
+  ASSERT_TRUE(csc::map(rows,starts,slots,p,true));
+  EXPECT_EQ(csc::Fill::Ready,fill());
+  EXPECT_EQ(p[3],3);
+  rows[0][2].second=std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(csc::Fill::Invalid,fill());
+  rows[0][2].second=1e-280;
+  EXPECT_EQ(csc::Fill::Expand,fill());
+  ASSERT_TRUE(csc::map(rows,starts,slots,p,false));
+  EXPECT_EQ(csc::Fill::Ready,fill());
+  EXPECT_EQ(p[3],5); EXPECT_EQ(i[p[2]],0); EXPECT_EQ(x[p[2]],1e-280);
+  rows[0][2].second=0.;
+  EXPECT_EQ(csc::Fill::Ready,fill());
+  EXPECT_EQ(p[3],5); EXPECT_EQ(x[p[2]],0.);
+  rows[0][0].first=1;
+  EXPECT_EQ(csc::Fill::Invalid,fill());
 }
 
 TEST(IDABatchJacobianTest, CertifiedSupportRetainsCSRAndZerosEveryTrial) {
@@ -732,4 +949,63 @@ TEST(IDABatchJacobianTest, RepeatedIncidenceHasBoundedPlanAndCompleteMatrix) {
 
 TEST(IDABatchJacobianTest, InterleavedRepeatedIncidenceStaysWithinBudget) {
   checkRepeatedIncidence(true);
+}
+
+namespace {
+constexpr uint64_t eventSnapshotBytes = 13 * sizeof(double);
+int32_t saveEventMatrixState(void *, uint8_t *out, uint64_t bytes) {
+  if (bytes != eventSnapshotBytes) return -1;
+  std::memcpy(out, x.data(), sizeof(x));
+  std::memcpy(out + sizeof(x), xp.data(), sizeof(xp));
+  std::memcpy(out + sizeof(x) + sizeof(xp), &a, sizeof(a));
+  return 0;
+}
+int32_t restoreEventMatrixState(void *, const uint8_t *in, uint64_t bytes) {
+  if (bytes != eventSnapshotBytes) return -1;
+  std::memcpy(x.data(), in, sizeof(x));
+  std::memcpy(xp.data(), in + sizeof(x), sizeof(xp));
+  std::memcpy(&a, in + sizeof(x) + sizeof(xp), sizeof(a));
+  return 0;
+}
+int32_t eventMatrixUpdate(void *, double) { return 0; }
+double eventStationaryResidual(double, const int64_t *row) { return f(0, row); }
+double eventStationaryScalar(double, const int64_t *) { return a; }
+int32_t eventMatrixRoot(void *, double time, const int64_t *, double *gap,
+                        uint8_t *active) {
+  *gap = time - .1;
+  *active = 1;
+  return 0;
+}
+}
+
+TEST(IDABatchJacobianTest, EventRestartPreservesEverySparseColumnIdentity) {
+  // Defensive descriptor fixture; normal .mo qualification is the non-square
+  // ArrayGroup model. This checks every post-restart matrix coordinate directly.
+  Guard guard;
+  getOptions().relativeTolerance = getOptions().absoluteTolerance = 1e-11;
+  x.fill(0); xp.fill(0); a = 0;
+  IDAInstance instance;
+  auto eq = prepare(instance);
+  // The stationary solution isolates restart layout from initial guesses for
+  // algebraic time derivatives; both original Jacobian formulas remain exact.
+  instance.setResidualFunction(eq, eventStationaryResidual);
+  instance.setResidualFunction(eq + 1, eventStationaryScalar);
+  uint64_t variables[] = {1, 0};
+  ASSERT_TRUE(instance.setBatchTangentFunctionV2(eq, 6, tangent, 2, variables));
+  ModelEventFamilyV1 family{sizeof(ModelEventFamilyV1), ModelRelationV1::Less,
+      0, nullptr, 0, 1, .1, eventMatrixRoot};
+  ModelEventsV1 events{1, sizeof(ModelEventsV1), 1, &family, nullptr,
+      eventSnapshotBytes, saveEventMatrixState, restoreEventMatrixState,
+      eventMatrixUpdate, eventMatrixUpdate};
+  instance.setModelEventsV1(&events);
+  ASSERT_TRUE(instance.calcIC());
+  ASSERT_TRUE(instance.step());
+  EXPECT_DOUBLE_EQ(instance.getCurrentTime(), .1);
+  EXPECT_FALSE(instance.modelEventTruthV1(0, 0, true));
+  MatrixInput input;
+  for (double alpha : {0., 3., -7.}) {
+    ASSERT_EQ(input.evaluate(instance, alpha, alpha * .125), 0);
+    input.check(alpha);
+  }
+  EXPECT_GT(batchCalls, 0u);
 }

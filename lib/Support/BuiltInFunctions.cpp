@@ -1,4 +1,8 @@
+// 中文：运行库内建函数也可由生成的工作线程核调用，诊断必须由有权提交结果的线程发出。
+// English: Generated worker kernels can call these builtins. Leave diagnostics to the thread that commits results.
+
 #include "marco/Runtime/Support/BuiltInFunctions.h"
+#include "IsolatedCall.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -67,6 +71,10 @@ void assert_void(bool condition, void *message, uint64_t level) {
   assert((level == 0 || level == 1) && "Unexpected assert level");
 
   if (!condition) {
+    // Never format or deliver a speculative warning/error on a worker.
+    // 中文：警告和失败只能由原顺序执行者发出。
+    if (auto *frame = ::marco::runtime::isolated::Call::current)
+      frame->decline();
     if (level == 0) {
       std::cerr << "warning: " << static_cast<const char *>(message)
                 << std::endl;
@@ -88,6 +96,8 @@ namespace {
   template<typename T>
   // 1. 泛型底层实现
   void* string_convert_impl(T value) {
+    if (auto *frame = ::marco::runtime::isolated::Call::current)
+      frame->decline();
     std::string str = std::to_string(value);
     char* res = static_cast<char*>(marco_malloc(str.length() + 1));
     std::strcpy(res, str.c_str());
@@ -124,6 +134,8 @@ RUNTIME_FUNC_DEF(string_convert, PTR(void), double)
   
   namespace {
   void* string_concat_impl(void* lhs, void* rhs) {
+    if (auto *frame = ::marco::runtime::isolated::Call::current)
+      frame->decline();
     const char* str_lhs = lhs ? static_cast<const char*>(lhs) : "";
     const char* str_rhs = rhs ? static_cast<const char*>(rhs) : "";
     
@@ -220,6 +232,7 @@ RUNTIME_FUNC_DEF(cosh, double, double)
 //===----------------------------------------------------------------------===//
 
 namespace {
+// 中文：源向量给出矩阵对角元，其余位置置零。
 /// Place some values on the diagonal of a matrix, and set all the other
 /// elements to zero.
 ///
@@ -365,6 +378,7 @@ RUNTIME_FUNC_DEF(floor, double, double)
 //===----------------------------------------------------------------------===//
 
 namespace {
+// 中文：将各轴长度相同的多维数组初始化为广义单位阵。
 /// Set a multi-dimensional array to an identity like matrix.
 ///
 /// @tparam T 	    data type
@@ -432,6 +446,7 @@ RUNTIME_FUNC_DEF(integer, double, double)
 //===----------------------------------------------------------------------===//
 
 namespace {
+// 中文：在给定区间内为一维数组生成等距采样值。
 /// Populate a 1-D array with equally spaced elements.
 ///
 /// @tparam T 		 data type
@@ -676,7 +691,8 @@ RUNTIME_FUNC_DEF(mod, double, double, double)
 //===----------------------------------------------------------------------===//
 
 namespace {
-/// Set all the elements of an array to zero.
+// 中文：将目标数组的所有元素设为一。
+// English: Fill the destination array with ones.
 ///
 /// @tparam T data type
 /// @param array   array to be populated
@@ -702,6 +718,7 @@ RUNTIME_FUNC_DEF(ones, void, ARRAY(double))
 //===----------------------------------------------------------------------===//
 
 namespace {
+// 中文：沿全部维度归约得到元素乘积。
 /// Multiply all the elements of an array.
 ///
 /// @tparam T 		 data type
@@ -777,6 +794,7 @@ RUNTIME_FUNC_DEF(rem, double, double, double)
 //===----------------------------------------------------------------------===//
 
 namespace {
+// 中文：返回数值的符号，零值单独映射为零。
 /// Get the sign of a value.
 ///
 /// @tparam T		 data type
@@ -878,6 +896,7 @@ RUNTIME_FUNC_DEF(sqrt, double, double)
 //===----------------------------------------------------------------------===//
 
 namespace {
+// 中文：跨全部维度归约得到元素之和。
 /// Sum all the elements of an array.
 ///
 /// @tparam T 		 data type
@@ -917,6 +936,7 @@ RUNTIME_FUNC_DEF(sum, double, ARRAY(double))
 //===----------------------------------------------------------------------===//
 
 namespace {
+// 中文：对称化以上三角为准，下三角由镜像得到，忽略源矩阵原有的下三角值。
 /// Populate the destination matrix so that it becomes the symmetric version
 /// of the source one, thus discarding the elements below the source diagonal.
 ///
@@ -1027,6 +1047,7 @@ RUNTIME_FUNC_DEF(tanh, double, double)
 //===----------------------------------------------------------------------===//
 
 namespace {
+// 中文：转置结果写入目标矩阵，目标行列尺寸须与源矩阵互换。
 /// Transpose a matrix.
 ///
 /// @tparam Destination destination type
@@ -1104,6 +1125,7 @@ RUNTIME_FUNC_DEF(transpose, void, ARRAY(double), ARRAY(double))
 //===----------------------------------------------------------------------===//
 
 namespace {
+// 中文：将目标数组的所有元素设为零。
 /// Set all the elements of an array to zero.
 ///
 /// @tparam T data type

@@ -1,3 +1,6 @@
+// 中文：打印选项控制采样结果的去向与表示，求解过程不依赖是否写出。
+// English: Output settings select the destination and representation independently of solver execution.
+
 #ifndef MARCO_RUNTIME_PRINTING_CONFIG_H
 #define MARCO_RUNTIME_PRINTING_CONFIG_H
 
@@ -22,6 +25,9 @@ struct PrintOptions {
 };
 
 PrintOptions &printOptions();
+// 中文：镜像策略单独存放，保留打印选项的原有布局。
+// Independent sink policy, preserving PrintOptions layout.
+bool &mirrorCSVToStdout();
 } // namespace marco::runtime::printing
 
 #endif // MARCO_RUNTIME_PRINTING_CONFIG_H

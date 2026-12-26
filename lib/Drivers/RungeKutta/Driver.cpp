@@ -1,3 +1,6 @@
+// 中文：试步与对外发布分离，只有已接受的步才能确定下一次采样时刻。
+// English: Separate trial steps from publication. Only an accepted step determines the next sample time.
+
 #include "marco/Runtime/Drivers/RungeKutta/Driver.h"
 #include "marco/Runtime/Drivers/RungeKutta/CLI.h"
 #include "marco/Runtime/Simulation/Options.h"
@@ -32,6 +35,9 @@ int RungeKutta::run() {
     return EXIT_FAILURE;
   }
 
+  // 中文：本后端无需IDA式一致化；保留初始方程求解后的原起点输出。
+  // This backend needs no IDA consistency phase; retain its initial-model row.
+  getSimulation()->getPrinter()->printValues();
   internal::SimulationTime clock(startTime, endTime);
   while (clock.hasNext()) {
     // 中文：最终试步必须受剩余时域限制，接受后以新时间判断终止。

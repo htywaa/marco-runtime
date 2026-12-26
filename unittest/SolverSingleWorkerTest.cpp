@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <exception>
+#include <set>
 #include <stdexcept>
 #include <sstream>
 #include <thread>
@@ -229,6 +230,56 @@ TEST(SolverSingleWorkerTest, CallbackCanSolveAnotherInstance) {
   expectCaller(2);
 }
 
+// With 24 independent rows and ten chunks per worker a one-worker solve
+// still crosses multiple chunks. Handles must be stable within each lane.
+TEST(SolverSingleWorkerTest, KinsolSeedCapacityFollowsWorkersNotChunks) {
+  static std::array<double, 24> value;
+  static std::array<uint64_t, 24> handles;
+  static std::atomic<bool> bad;
+  for (auto count : {1u, 4u}) {
+    OptionsGuard options(count);
+    value.fill(-3.);
+    handles.fill(UINT64_MAX);
+    bad = false;
+    KINSOLInstance solver;
+    uint64_t dims[] = {24};
+    int64_t range[] = {0, 24};
+    auto x = solver.addVariable(1, dims,
+        +[](const uint64_t *i){ return value[*i]; },
+        +[](double v, const uint64_t *i){ value[*i] = v; }, "q");
+    auto eq = solver.addEquation(range, 1, "q[i]=t+i");
+    solver.addVariableAccess(eq, x, +[](const int64_t *i, uint64_t *out){ *out = *i; });
+    solver.setTimedResidualFunction(eq,
+        +[](double t, const int64_t *i){ return value[*i] - t - *i; });
+    solver.addTimedJacobianFunction(eq, x,
+        +[](double, const int64_t *i, const uint64_t *j, double,
+            uint64_t, const uint64_t *seed) {
+          auto &slot = handles[*i];
+          if (!seed || (slot != UINT64_MAX && slot != *seed) ||
+              uint64_t(*i) != *j) {
+            bad = true;
+            return 0.;
+          }
+          slot = *seed;
+          return 1.;
+        }, 1, dims);
+    for (double t : {1., -4.}) {
+      ASSERT_TRUE(solver.solve(t));
+      ASSERT_TRUE(solver.factorizeCurrentJacobian(t));
+      EXPECT_FALSE(bad);
+      for (unsigned i = 0; i < 24; ++i) {
+        EXPECT_NEAR(value[i], t + i, 1e-10);
+        EXPECT_NE(handles[i], UINT64_MAX);
+      }
+    }
+#ifdef THREADS_ENABLE
+    EXPECT_EQ(std::set<uint64_t>(handles.begin(), handles.end()).size(), count);
+#else
+    EXPECT_EQ(std::set<uint64_t>(handles.begin(), handles.end()).size(), 1u);
+#endif
+  }
+}
+
 TEST(SolverSingleWorkerTest, MultiWorkerCallbacksKeepWorkerThreads) {
   OptionsGuard options(2);
   KINSOLInstance instance;
@@ -272,40 +323,29 @@ TEST(SolverSingleWorkerTest, StatisticsReportTheActualCallerThread) {
   expectCaller(0);
 }
 
-TEST(SolverSingleWorkerTest, ExceptionKeepsBuildSpecificBehavior) {
-#ifdef THREADS_ENABLE
-  EXPECT_EXIT({
-    std::set_terminate([] { std::_Exit(23); });
-    OptionsGuard options;
+TEST(SolverSingleWorkerTest, ExceptionRestoresAndFailsInEveryBuild) {
+  for (unsigned workers : {1u, 2u}) {
+    OptionsGuard options(workers);
     KINSOLInstance instance;
     prepare<0>(instance);
     throwResidual = true;
-    instance.solve(2.5);
-  }, testing::ExitedWithCode(23), "");
-#else
-  OptionsGuard options;
-  KINSOLInstance instance;
-  prepare<0>(instance);
-  throwResidual = true;
-  EXPECT_THROW(instance.solve(2.5), std::runtime_error);
-#endif
+    EXPECT_FALSE(instance.solve(2.5));
+    EXPECT_DOUBLE_EQ(slots[0].value, -1);
+    throwResidual = false;
+    ASSERT_TRUE(instance.solve(3.5));
+    EXPECT_NEAR(slots[0].value, 3.5, 1e-10);
+  }
 }
 
-TEST(SolverSingleWorkerTest, IDAExceptionKeepsBuildSpecificBehavior) {
-#ifdef THREADS_ENABLE
-  EXPECT_EXIT({
-    std::set_terminate([] { std::_Exit(23); });
-    OptionsGuard options;
+TEST(SolverSingleWorkerTest, IDACallbackExceptionDoesNotCrossSolverBoundary) {
+  for (unsigned workers : {1u, 2u}) {
+    OptionsGuard options(workers);
     IDAInstance instance;
     prepare<0>(instance);
+    const double before = slots[0].value;
     throwResidual = true;
-    instance.calcIC();
-  }, testing::ExitedWithCode(23), "");
-#else
-  OptionsGuard options;
-  IDAInstance instance;
-  prepare<0>(instance);
-  throwResidual = true;
-  EXPECT_THROW(instance.calcIC(), std::runtime_error);
-#endif
+    EXPECT_FALSE(instance.calcIC());
+    EXPECT_DOUBLE_EQ(slots[0].value, before);
+    EXPECT_DOUBLE_EQ(instance.getCurrentTime(), 0);
+  }
 }

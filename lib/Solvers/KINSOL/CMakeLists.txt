@@ -1,3 +1,5 @@
+# 中文：选项与求解器分别提供静态和动态目标，使两种链接方式使用同一组数值实现。
+# English: Build static and shared options and solver targets from the same numerical sources.
 # Options libraries.
 set(OPTIONS_SRC
     Options.cpp)
@@ -25,8 +27,15 @@ set(SOLVER_SRC
     # English: The shared core serves both ordinary KINSOL and IDA component-local closure.
     Instance.cpp
     Profiler.cpp
+    ReconstructedNonlinearSystem.cpp
+    ReconstructedNonlinearBlocks.cpp
+    ReconstructedResponseBatch.cpp
+    ReconstructedFeedbackPattern.cpp
+    ReconstructedDirections.cpp
+    MonolithicClosure.cpp
+    FeedbackBlockAnchor.cpp
     ScalarBlockPlan.cpp
-  ScalarBlockSolver.cpp
+    ScalarBlockSolver.cpp
     SparseNonlinearSystem.cpp)
 
 marco_add_runtime_shared_library(SolverKINSOL

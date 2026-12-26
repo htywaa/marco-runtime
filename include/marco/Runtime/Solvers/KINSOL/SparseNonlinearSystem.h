@@ -8,9 +8,15 @@
 #include "sunlinsol/sunlinsol_klu.h"
 #include "sunmatrix/sunmatrix_sparse.h"
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <map>
+#include <memory>
 #include <vector>
+
+namespace marco::runtime::sundials::ida {
+class AlgebraicExecution;
+}
 
 namespace marco::runtime::sundials::kinsol {
 
@@ -124,6 +130,8 @@ public:
   bool solveFactorized(const std::vector<double> &rhs,
                        std::vector<double> &solution);
 
+  // 中文：变量与残差分属列、行两个空间，调用者须按各自的标量顺序传入尺度。
+  // English: Variable and residual scales belong to column and row spaces respectively. Supply each in its own scalar order.
   bool setScaling(const std::vector<double> &variableScale,
                   const std::vector<double> &residualScale);
 
@@ -152,6 +160,22 @@ public:
       const std::vector<uint64_t> &columns, ConditionEstimate &estimate,
       uint64_t denseLimit = 64) const;
 
+  /// A borrowed numeric point, not a matching/ownership certificate. Arrays
+  /// have size+1, nonZeros, nonZeros, size, size entries respectively and must
+  /// remain alive/unchanged during the query. The external overload validates
+  /// CSR and scales, then uses the SAME estimator as the ordinary solver.
+  /// 中文：只借用当前数值点，不授予结构权威；外部视图验证CSR和尺度后，
+  /// 共用原估计器，不修改求解器矩阵、回调、模型值或分解资格。
+  struct ScaledJacobianView {
+    uint64_t size, nonZeros;
+    const sunindextype *rowPointers, *columnIndices;
+    const realtype *values, *variableScale, *residualScale;
+  };
+  bool estimateScaledSubmatrixCondition(
+      const ScaledJacobianView &, const std::vector<uint64_t> &rows,
+      const std::vector<uint64_t> &columns, ConditionEstimate &estimate,
+      uint64_t denseLimit = 64) const;
+
   const std::vector<double> &getVariableScale() const {
     return currentVariableScale;
   }
@@ -175,6 +199,14 @@ public:
   }
 
 private:
+  friend class ReconstructedResponseBatch;
+  friend class MonolithicClosure;
+  FactorizationStatus setupEvaluated();
+  friend class ida::AlgebraicExecution;
+  bool setFunctionNormTolerance(realtype tolerance);
+  bool estimateScaledSubmatrixConditionImpl(
+      const ScaledJacobianView &, const std::vector<uint64_t> &,
+      const std::vector<uint64_t> &, ConditionEstimate &, uint64_t) const;
   friend class KINSOLInstance;
   bool estimateFlatCondition(const double *matrix,
       const std::vector<uint64_t> &rows, const std::vector<uint64_t> &columns,
@@ -219,6 +251,10 @@ private:
   realtype currentTime{0};
   bool initialized{false};
   bool callbackFailed{false};
+  // 中文：C 回调只记录异常；离开 SUNDIALS 后交还拥有恢复责任的 C++ 调用者。
+  // C callbacks capture exceptions; the C++ recovery owner receives them only
+  // after control has returned from SUNDIALS.
+  std::exception_ptr callbackException;
   bool explicitFactorizationValid{false};
   int lastSolveFlag{KIN_SUCCESS};
   uint64_t lastNonlinearIterations{0};
@@ -248,12 +284,12 @@ private:
   SUNLinearSolver linearSolver{nullptr};
   std::vector<double> currentVariableScale;
   std::vector<double> currentResidualScale;
-  // 中文：condition 查询间只保留容量，下一次使用前覆盖全部映射、矩阵、主元排列和求解向量。
-  //       稠密容量受既有 denseLimit 的最大准入查询约束，保留容量不能授权更大的稠密计算。
-  // Only capacity survives condition queries. Every mapping, matrix, pivot
-  // permutation and solve vector is overwritten before its next use. Dense
-  // capacity is bounded by the largest query admitted by the existing
-  // denseLimit; retaining it never authorizes a larger dense computation.
+  // 中文：稠密路径仅重用容量。稀疏估计每次重提 CSC，仅以精确模式
+  // 复用排序，且仅在缩放后矩阵逐位相等时复用数值因子。
+  // Dense scratch retains capacity only. No estimator changes denseLimit.
+  // The sparse path rebuilds CSC and rechecks rank and condition on every call.
+  struct ConditionFactors;
+  mutable std::unique_ptr<ConditionFactors> sparseCondition;
   struct ConditionWorkspace {
     std::vector<int64_t> localColumns;
     std::vector<bool> localRows;

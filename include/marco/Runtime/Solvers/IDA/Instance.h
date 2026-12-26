@@ -1,3 +1,5 @@
+// 中文：IDA 实例把生成模型的登记映射到当前积分布局，并协调私有求解、事件和换基。
+// English: The IDA instance maps model registrations to the active integration layout and coordinates private solves, events and basis changes.
 #ifndef MARCO_RUNTIME_SOLVERS_IDA_INSTANCE_H
 #define MARCO_RUNTIME_SOLVERS_IDA_INSTANCE_H
 
@@ -6,8 +8,16 @@
 #include "ida/ida.h"
 #include "marco/Runtime/Solvers/KINSOL/ScalarBlockPlan.h"
 #include "marco/Runtime/Solvers/IDA/C2KernelV1.h"
+#include "marco/Runtime/Solvers/IDA/C2KernelV2.h"
+#include "marco/Runtime/Solvers/IDA/C2KernelV3.h"
+#include "marco/Runtime/Solvers/IDA/C2KernelV4.h"
+#include "marco/Runtime/Solvers/IDA/StructuredKernelABI.h"
+#include "marco/Runtime/Solvers/IDA/ModelEventsV1.h"
+#include "marco/Runtime/Solvers/IDA/PreparationAccounting.h"
+#include "marco/Runtime/Solvers/IDA/JacobianSeedsV1.h"
+#include "marco/Runtime/Solvers/IDA/PublicationAffineV1.h"
 #include "marco/Runtime/Solvers/SUNDIALS/DiscontinuityCoordinator.h"
-#include "marco/Runtime/Solvers/SUNDIALS/Instance.h"
+#include "marco/Runtime/Solvers/SUNDIALS/BoundVariable.h"
 #include "nvector/nvector_serial.h"
 #include "sundials/sundials_config.h"
 #include "sundials/sundials_types.h"
@@ -22,8 +32,14 @@
 #include <vector>
 
 namespace marco::runtime::sundials::ida {
+class CallbackFrames;
+class AlgebraicExecution;
+class PublicationAffineExecution;
+struct FixedTimeExecution;
+namespace structured { struct Frame; }
 enum class VariableKind { ALGEBRAIC, STATE };
 
+// 中文：按当前时刻与方程下标求单行残差。
 /// Signature of residual functions.
 /// The 1st argument is the current time.
 /// The 2nd argument is a pointer to the list of equation indices.
@@ -66,6 +82,7 @@ using BatchPreparedTangentFunctionV3 = int32_t (*)(
     double, double, const double *, const uint64_t *, double *, uint64_t,
     double *, uint8_t *);
 
+// 中文：雅可比回调按时刻、方程和变量下标、率权重及池中的种子编号返回单项偏导。
 /// Signature of Jacobian functions.
 /// The 1st argument is the current time.
 /// The 2nd argument is a pointer to the list of equation indices.
@@ -77,16 +94,19 @@ using BatchPreparedTangentFunctionV3 = int32_t (*)(
 using JacobianFunction = double (*)(double, const int64_t *, const uint64_t *,
                                     double, uint64_t, const uint64_t *);
 
+// 中文：描述符绑定函数及各自动微分种子的元素数。
 /// A descriptor of a Jacobian function is a pair of value consisting in:
 ///  - the function pointer
 ///  - the number of elements of each AD seed
 using JacobianFunctionDescriptor =
     std::pair<JacobianFunction, std::vector<uint64_t>>;
 
+// 中文：每个雅可比函数使用所属内存池中的种子缓冲区编号。
 /// A map indicating the IDs of the buffers living inside the memory pool to
 /// be used as AD seeds for each Jacobian function.
 using JacobianSeedsMap = std::map<JacobianFunction, std::vector<uint64_t>>;
 
+// 中文：线程工作块携带方程编号、左闭右开下标范围和求偏导所用的缓冲区映射。
 /// A chunk of equations to be processed by a thread while computing the
 /// residual values or partial derivatives.
 /// A chunk is composed of:
@@ -268,6 +288,19 @@ struct ConstraintBasisHealthCertificate {
   bool responseAvailable{false};
 };
 
+// 中文：只供经原M／直接定义DAG验证的V2表示。原辅助敏感性不伪装成
+// 反馈健康；旧V1证书及其完整闭包字段保持原义。
+// V2 representation certificate, used only after actual-M/direct-DAG binding.
+// Original auxiliary sensitivity is distinct from feedback health. Old V1
+// certificates and their full-closure fields retain their meaning.
+struct ConstraintReconstructionHealthCertificate {
+  ConstraintConditionEstimate originalChart, composedChart, feedback;
+  ConstraintConditionEstimate originalSensitivity;
+  bool originalSensitivityAvailable{false};
+  double feedbackResponseAmplification{0}, originalResponseAmplification{0};
+  bool responseAvailable{false};
+};
+
 ConstraintConditionEstimate
 estimateConstraintCondition(const std::vector<double> &matrix, uint64_t size);
 
@@ -280,6 +313,9 @@ bool shouldRequestConstraintStateSetSwitch(
 ConstraintBasisHealthAction classifyConstraintBasisHealth(
     const ConstraintBasisHealthCertificate &certificate,
     bool failedLocalTrial);
+ConstraintBasisHealthAction classifyConstraintReconstructionHealth(
+    const ConstraintReconstructionHealthCertificate &, bool failedLocalTrial,
+    bool hasCoordinateChart);
 
 /// 中文：IDAReInit 后只通过公开 API 以 order 1 重建历史，并受控恢复步长与阶数。
 /// English: After IDAReInit, rebuild history through public APIs at order one
@@ -364,19 +400,44 @@ bool composeExecutionGroupDerivative(
 /// English: An IDA instance coordinates outer integration, component-local
 /// sparse closures, accepted checkpoints, and discontinuity transactions
 /// shared by model events and state-basis switches.
-/// With one effective worker, equation callbacks execute on the caller thread
-/// and observe its TLS. Multiple workers keep pool-thread execution. This does
-/// not make one solver instance concurrently callable or reentrant.
+/// Whole-family callbacks and opaque equations retain caller TLS. Eligible
+/// disjoint range kernels may use the instance pool. The solver instance is
+/// still neither concurrently callable nor reentrant.
 class IDAInstance {
+  friend struct BoundRegistration;
+  friend class IntegrationKrylov;
+  friend class AugmentedLinearSolver;
+  friend class CallbackFrames;
+  friend class DeviceExecutionBackend;
+  class DirectTraversal;
 public:
   IDAInstance();
 
   ~IDAInstance();
+  void reserveStructuredFrame(int64_t elements);
+  void bindFrameCallbacks(uint64_t, const void *const *);
+
+  int32_t registerJacobianSeedsV1(Equation equation, Variable variable,
+                                 const MarcoIDAJacobianSeedsV1 &descriptor);
+  int32_t bindJacobianSeedsV1(Equation, Variable, const void *,
+      MarcoIDASeededJacobianV1, MarcoIDAIndexedJacobianV1);
+  // 中文：索引求值只写调用者的私有临时区，不发表、不更新事件、不缓存数值。
+  /// Indexed evaluation writes only caller-private scratch. No publication,
+  /// event update or cached numeric value belongs to this registry.
+  int32_t evaluateJacobianSeedsV1(Equation equation, Variable variable,
+      double time, uint64_t count, const int64_t *equationIndices,
+      uint64_t equationIndexCount, const uint64_t *variableIndices,
+      uint64_t variableIndexCount, const double *valueWeights,
+      const double *rateWeights, uint64_t weightCount, uint64_t pool,
+      const uint64_t *seeds, uint64_t seedCount, double *output,
+      uint64_t outputCount) const;
 
   void setStartTime(double time);
   void setEndTime(double time);
   void setTimeStep(double time);
   void setSuppressAlgebraicErrorTest(bool suppress);
+  void setModelEventsV1(const ModelEventsV1 *description);
+  bool modelEventTruthV1(uint64_t family, uint64_t coordinate, bool initialValue);
 
   /// 中文：以下注册函数只装配编译期证书，不执行运行时 Matching。initialize()
   /// 会在分配 IDA 向量前统一校验 handles、owners、维数和活动状态集。
@@ -476,6 +537,7 @@ public:
   bool setVariableNominal(Variable variable,
                           VariableGetter nominalGetterFunction);
 
+  // 中文：登记由 IDA 负责求解的方程信息。
   /// Add the information about an equation that is handled by IDA.
   Equation addEquation(const int64_t *ranges, uint64_t rank,
                        const char *stringRepresentation);
@@ -486,15 +548,16 @@ public:
   void addVariableRangeAccess(Equation equation, Variable variable,
                               const int64_t *ranges, uint64_t rank);
 
+  // 中文：为原方程绑定残差回调。
   /// Add the function pointer that computes the residual value of an
   /// equation.
   void setResidualFunction(Equation equationIndex,
                            ResidualFunction residualFunction);
 
-  /// 中文：这是附加优化契约，标量回调仍必需。V1 仅在单 worker 且无 C2 描述符时使用调用线程。
+  /// 中文：整族在调用线程执行，按族核验布局与覆盖；仍需标量入口。
   ///       重复或无效注册在 initialize() 分配前失败。
-  /// Additive optimization contract; the scalar callback remains mandatory.
-  /// V1 uses the calling thread only with one worker and no C2 descriptors.
+  /// Optional whole-family batch on the calling thread. The scalar callback
+  /// remains mandatory. Validate layout and coverage independently per family.
   /// Invalid or duplicate registrations fail initialize(), before allocation.
   bool setBatchResidualFunctionV1(Equation equation, uint64_t count,
                                    BatchResidualFunctionV1 function);
@@ -534,12 +597,14 @@ public:
   bool setScalarExplicitV1(Equation equation, Variable matched,
                            ResidualFunction function);
 
+  // 中文：登记计算指定方程偏导的函数。
   /// Add the function pointer that computes a partial derivative of an
   /// equation.
   void addJacobianFunction(Equation equationIndex, Variable variableIndex,
                            JacobianFunction jacobianFunction,
                            uint64_t numOfSeeds, uint64_t *seedSizes);
 
+  // 中文：分配后、首次推进前建立求解对象与选项，无效登记可能导致初始化失败。
   /// Instantiate and initialize all the classes needed by IDA in order to
   /// solve the given system of equations. It also sets optional simulation
   /// parameters for IDA. It must be called before the first usage of
@@ -547,11 +612,13 @@ public:
   /// malformed model.
   bool initialize();
 
+  // 中文：通过返回值报告一致初值求解是否成功。
   /// Invoke IDA to perform the computation of the initial values of the
   /// variables. Returns true if the computation was successful, false
   /// otherwise.
   bool calcIC();
 
+  // 中文：请求下一输出时刻。指定间隔时按等距网格输出，否则逐步输出。
   /// Invoke IDA to perform one step of the computation. If a time step is
   /// given, the output will show the variables in an equidistant time grid
   /// based on the step time parameter. Otherwise, the output will show the
@@ -559,9 +626,11 @@ public:
   /// computation was successful, false otherwise.
   bool step();
 
+  // 中文：最近一次推进到达的时刻。
   /// Returns the time reached by the solver after the last step.
   realtype getCurrentTime() const;
 
+  // 中文：输出本系统的求解统计。
   /// Prints statistics regarding the computation of the system.
   void printStatistics() const;
 
@@ -578,6 +647,7 @@ public:
                               N_Vector derivatives, N_Vector residuals,
                               void *userData);
 
+  // 中文：经 IDASetJacFn 绑定的雅可比回调。
   /// IDALsJacFn user-defined Jacobian approximation function, passed to
   /// IDA through IDASetJacFn. It contains how to compute the Jacobian
   /// Matrix of the system, starting from the provided UserData struct,
@@ -589,11 +659,79 @@ public:
                             N_Vector tempv1, N_Vector tempv2, N_Vector tempv3);
 
 private:
+  friend class PublicationAffineExecution;
+  AlgebraicExecution *getAlgebraicExecution() const;
+  bool fixedTimeTrialActive() const;
+  bool hasFixedStatePointContract() const;
+  bool bindOutputStep(realtype left, realtype right);
+  bool observeInterior(realtype time);
+  bool canDeferLocalRecovery(realtype time) const;
+  bool prepareDirectedOutput(realtype time);
+  bool makePublishedPointConsistent(realtype time);
+  // 中文：发表、事件初猜与率输出共享点布局，但各自承担不同的原行核验责任。
+  // English: Publication, event guesses and rate output share a point layout but have distinct row validation obligations.
+  enum class FixedPointPurpose { Publication, EventInitialGuess, StableRateOutput };
+  bool prepareFixedStatePoint(realtype time, FixedPointPurpose purpose);
+  enum class JacobianPurpose { Integration, FixedStatePoint };
+  static int assembleJacobian(JacobianPurpose purpose, realtype time,
+      realtype alpha, N_Vector variables, N_Vector derivatives,
+      N_Vector residuals, SUNMatrix matrix, void *userData);
+  int evaluatePointJacobianEntry(Equation equation, const JacobianColumn &column,
+      const int64_t *equationIndices, realtype time,
+      const uint64_t *seeds, uint64_t seedCount, double &result) const;
+  bool validateJacobianSeedRegistrations();
   bool chargeBatchAnalysis(uint64_t work, uint64_t storage = 0);
+  bool chargeRequiredPreparation(uint64_t work, uint64_t storage = 0);
+  bool chargeRequiredControl(uint64_t work, uint64_t storage = 0);
+  template <class Descriptor> int32_t registerPublication(const Descriptor &);
 public:
+  int32_t registerPublicationAffineV1(const MarcoIDAPublicationAffineV1 &);
+  int32_t registerPublicationAffineV2(const MarcoIDAPublicationAffineV2 &);
+  int32_t registerPublicationAffineV3(const MarcoIDAPublicationAffineV3 &);
+  int32_t bindPublicationPartials(uint32_t, uint32_t, uint64_t,
+                                  const MarcoIDAPublicationPartialV1 *);
+  int32_t registerPublicationInput(uint64_t,uint64_t,MarcoIDAPublicationAccess,MarcoIDAPublicationInputValue);
   bool registerC2KernelV1(const MarcoC2KernelV1 &descriptor);
+  int32_t setConstraintEquationMatchingV1(uint64_t domain, uint64_t epoch,
+      uint64_t group, Equation equation, Variable variable,
+      MarcoC2CoordinateMapV2 matching);
+  int32_t setConstraintEquationMatchingV2(uint64_t domain, uint64_t epoch,
+      uint64_t group, Equation equation, Variable variable,
+      MarcoC2CoordinateMapV2 matching, uint32_t protectedRow);
+  int32_t registerC2KernelV2(const MarcoC2KernelV2 &descriptor);
+  int32_t registerC2KernelV3(const MarcoC2KernelV3 &descriptor);
+  int32_t registerC2KernelV4(const MarcoC2KernelV4 &descriptor);
+  int32_t registerStructuredKernel(uint64_t domain,uint64_t epoch,uint64_t group,
+      uint64_t count,const uint64_t *bindings,MarcoRangeKernelFn residual,
+      MarcoRangeKernelFn recover);
+  int32_t registerC2StableBlock(uint64_t domain, uint64_t epoch, uint64_t group,
+      uint64_t rowCount, const uint64_t *rows, uint64_t entryBytes,
+      uint64_t partialCount, const MarcoC2StablePartialV1 *partials);
+  int32_t registerC2FixedExterior(uint64_t domain,uint64_t epoch,uint64_t group,
+      uint64_t rowBytes,uint64_t count,const MarcoC2FixedExteriorRowV1 *);
+  int32_t registerC2RowTransport(uint64_t domain, uint64_t epoch, uint64_t group,
+      Equation equation, Variable representative, Equation outerEquation,
+      MarcoC2CoordinateMapV2 map, uint64_t count);
 private:
+  int32_t registerC2Reconstruction(const MarcoC2KernelV2 &descriptor,
+                                   bool partialDefinitions,
+                                   const MarcoC2KernelV4 *hierarchical=nullptr);
   struct C2KernelRegistration;
+  struct C2ReconstructionRegistration;
+  // 中文：保留实际配对回调，布局重建时按原行坐标重新绑定，不能只凭变量句柄推断目标。
+  // English: Retain the actual matching callback. Rebind by row coordinate on layout changes instead of inferring a target from its handle.
+  struct C2EquationMatching {
+    Variable variable;
+    MarcoC2CoordinateMapV2 mapping;
+    std::optional<bool> protectedRow;
+  };
+  int32_t storeConstraintEquationMatching(uint64_t domain,uint64_t epoch,
+      uint64_t group,Equation equation,Variable variable,
+      MarcoC2CoordinateMapV2 matching,std::optional<bool> protectedRow);
+  std::map<std::tuple<uint64_t, uint64_t, uint64_t, Equation>, C2EquationMatching>
+      c2EquationMatching;
+  std::map<std::tuple<uint64_t, uint64_t, uint64_t>,
+           std::unique_ptr<C2ReconstructionRegistration>> c2Reconstructions;
   std::map<std::tuple<uint64_t, uint64_t, uint64_t>,
            std::unique_ptr<C2KernelRegistration>> c2Kernels;
   uint64_t c2KernelRows{0};
@@ -630,11 +768,15 @@ private:
   computeAccessedJacobianColumns(Equation eq, const int64_t *equationIndices,
                                  bool includeLocalVariables) const;
 
-  void computeNNZ();
+  bool prepareStreamedColors();
 
   void rebuildJacobianMatrixStorage();
 
-  void computeThreadChunks();
+  bool prepareDirectFamilies();
+  bool prepareStructuredFrame();
+  uint64_t frameElements = 0;
+  std::shared_ptr<structured::Frame> structuredFrame;
+  std::shared_ptr<CallbackFrames> callbackFrames;
 
   void copyVariablesFromMARCO(N_Vector algebraicAndStateVariablesVector,
                               N_Vector derivativeVariablesVector);
@@ -642,12 +784,18 @@ private:
   void copyVariablesIntoMARCO(N_Vector algebraicAndStateVariablesVector,
                               N_Vector derivativeVariablesVector);
 
-  void equationsParallelIteration(
-      EquationsParallelIterationKind kind,
-      std::function<void(Equation equation,
-                         const std::vector<int64_t> &equationIndices,
-                         const JacobianSeedsMap &jacobianSeedsMap)>
-          processFn);
+  using DirectSeeds = std::map<Variable, std::vector<uint64_t>>;
+  struct DirectFamily {
+    Equation equation;
+    uint64_t rows;
+    std::vector<int64_t> begin, end;
+    DirectSeeds seeds;
+  };
+  using DirectVisitor = std::function<void(Equation, const std::vector<int64_t> &,
+                                           const DirectSeeds &, bool)>;
+  void visitDirectFamilies(EquationsParallelIterationKind kind,
+                           bool combined, double time, double alpha,
+                           double *output, const int &failure, const DirectVisitor &visit);
 
   void getVariableBeginIndices(Variable variable,
                                std::vector<uint64_t> &indices) const;
@@ -673,8 +821,51 @@ private:
   void printConstraintExecutionStatistics(const char *prefix) const;
 
   struct ConstraintComponentExecutionRuntime;
+  struct AcceptedConstraintCheckpoint;
+  struct C2ReconstructionExecution;
+  struct C2ReconstructionSourceScope;
+  struct ConstraintPreparationSnapshot;
   bool validateConstraintStateSetRegistrations();
+  bool isStaticSupportClosure(
+      const SolverExecutionGroupDescriptor &group,
+      const ConstraintComponentExecutionRuntime &execution) const;
   bool prepareConstraintComponentExecutions();
+  bool buildConstraintComponentExecutions();
+  bool prepareC2Reconstruction(ConstraintComponentExecutionRuntime &,
+      const std::tuple<uint64_t,uint64_t,uint64_t> &);
+  bool finalizeC2ReconstructionInputs(ConstraintComponentExecutionRuntime &);
+  struct C2StableResponseAssembly;
+  bool stableBlockResponses(ConstraintComponentExecutionRuntime &, realtype,
+                            bool ratePass, C2StableResponseAssembly &);
+  bool bindC2RowTransports(ConstraintComponentExecutionRuntime &,
+      const std::tuple<uint64_t,uint64_t,uint64_t> &);
+  int32_t orderTransportedDefinitions(C2ReconstructionExecution &);
+  bool validateTransportedSourceRows(realtype time);
+  bool hasC2ReconstructionSourceGroup(const std::tuple<uint64_t,uint64_t,uint64_t> &) const;
+  int32_t readC2ReconstructionSourceScope(const std::tuple<uint64_t,uint64_t,uint64_t> &,
+      C2ReconstructionSourceScope &);
+  int solveC2Reconstruction(ConstraintComponentExecutionRuntime &, realtype time);
+  int verifyDenseReconstruction(ConstraintComponentExecutionRuntime &, realtype time);
+  int32_t prepareC2FixedExterior(ConstraintComponentExecutionRuntime &,C2ReconstructionExecution &,
+      const std::function<std::optional<uint64_t>(uint64_t)> &matchedColumn);
+  int evaluateC2DirectedRows(ConstraintComponentExecutionRuntime &,realtype);
+  int solveC2AffineRows(ConstraintComponentExecutionRuntime &);
+  bool checkC2FixedExterior(C2ReconstructionExecution &);
+  int prepareC2ConditionalStart(ConstraintComponentExecutionRuntime &,
+                                const std::vector<double> &, bool &applied);
+  bool factorizeC2Reconstruction(ConstraintComponentExecutionRuntime &, realtype time);
+  bool solveC2ReconstructionResponse(ConstraintComponentExecutionRuntime &,
+      const std::vector<double> &, std::vector<double> &);
+  void requestConstraintBasisSwitch(ConstraintComponentExecutionRuntime &, realtype time,
+      const char *phase,const ConstraintConditionEstimate &,const char *reason);
+  std::unique_ptr<ConstraintPreparationSnapshot> captureConstraintPreparation();
+  void restoreConstraintPreparation(ConstraintPreparationSnapshot &snapshot);
+  void invalidateConstraintPreparationTrials(bool lendEndpoint = false);
+  void releaseAcceptedPreparation();
+  enum class CouplingSeedStatus { Ready, MissingCallback, ResourceFailure };
+  CouplingSeedStatus attachCouplingSeeds(
+      ConstraintComponentExecutionRuntime &execution, Equation equation,
+      Variable variable);
   int solveConstraintComponents(realtype time);
   template <bool Generated> int solveConstraintComponentsBody(realtype time);
   using ConstraintSolveEntry = int (IDAInstance::*)(realtype);
@@ -686,11 +877,23 @@ private:
       const std::vector<int64_t> &equationIndices,
       const JacobianColumn &column, realtype time, realtype alpha,
       double &result);
+  bool evaluateConstraintJacobian(
+      ConstraintComponentExecutionRuntime &execution, Equation equation,
+      const std::vector<int64_t> &equationIndices,
+      const JacobianColumn &column, realtype time, realtype alpha,
+      double &result, JacobianPurpose purpose);
   bool applyConstraintSchur(realtype time, realtype alpha);
+  bool applyConstraintSchur(realtype time, realtype alpha,
+      JacobianPurpose purpose);
+  bool applyConstraintSchur(realtype time, realtype alpha,
+      JacobianPurpose purpose, const std::function<bool()> &advancePointDirection);
   bool isLocalVariable(Variable variable) const;
   bool isLocalEquation(Equation equation) const;
-  void saveAcceptedConstraintCheckpoint(realtype time);
+  bool saveAcceptedConstraintCheckpoint(realtype time);
   bool restoreAcceptedConstraintCheckpoint();
+  bool captureConstraintCheckpoint(realtype time, AcceptedConstraintCheckpoint &checkpoint);
+  bool restoreConstraintCheckpoint(const AcceptedConstraintCheckpoint &checkpoint);
+  bool loadConstraintValues(const AcceptedConstraintCheckpoint &checkpoint);
   bool verifyAcceptedConstraintCheckpointRestored(
       ConstraintSwitchScope scope, uint64_t expectedStateSet,
       double &maximumDifference);
@@ -700,6 +903,16 @@ private:
   bool performPendingBasisSwitch();
   bool rebuildIDAAfterBasisSwitch(realtype time);
   bool advanceIDAReInitRecovery(realtype time);
+  bool setModelEventRoots();
+  bool performModelEvents(realtype time, const std::vector<int> &crossings);
+  bool makeModelEventConsistent(realtype time);
+  bool captureModelEventEntry(realtype time);
+  bool solveAlgebraicAt(realtype time);
+  bool installAlgebraicPredictor(realtype time);
+  bool projectPhysicalEventCoordinates(ConstraintSwitchScope scope,
+                                        uint64_t stateSet);
+  static int modelEventRoots(realtype time, N_Vector variables,
+                              N_Vector derivatives, realtype *roots, void *data);
   static void idaErrorHandler(int errorCode, const char *module,
                               const char *function, char *message,
                               void *userData);
@@ -711,6 +924,8 @@ private:
   bool idaInit();
   bool idaSVTolerances();
   bool idaSetLinearSolver();
+  bool createIntegrationLinearSolver();
+  bool writeIntegrationJacobian(SUNMatrix matrix);
   bool idaSetUserData();
   bool idaSetMaxNumSteps();
   bool idaSetInitialStepSize();
@@ -754,6 +969,12 @@ private:
 
   // Whether the instance has been inizialized or not.
   bool initialized{false};
+  // Distinct fixed-time scopes share this original pointer-sized slot.
+  // A mixed point never activates the pure-algebraic integration bypass.
+  // 中文：原指针槽区分两种固定时刻职责，混合点不触发纯代数积分分流。
+  std::unique_ptr<FixedTimeExecution> fixedTimeExecution;
+  static_assert(sizeof(decltype(fixedTimeExecution)) == sizeof(std::unique_ptr<AlgebraicExecution>));
+  static_assert(alignof(decltype(fixedTimeExecution)) == alignof(std::unique_ptr<AlgebraicExecution>));
 
   // 中文：模型级默认只在 CLI 未显式指定时生效，最终值和来源一并保留供 probe。
   // English: The model-level default applies only without an explicit CLI
@@ -796,6 +1017,24 @@ private:
   std::vector<bool> localConstraintEquations;
   std::vector<std::unique_ptr<ConstraintComponentExecutionRuntime>>
       constraintComponentExecutions;
+  // 中文：仅事务期间保有旧准备资源；布局绑定真实配置，数值由原checkpoint恢复。
+  // Retain accepted resources only during a transaction. The layout is bound
+  // to the actual configuration; the original checkpoint restores values.
+  std::unique_ptr<ConstraintPreparationSnapshot> acceptedPreparationBackup;
+  std::map<uint64_t, uint64_t> preparedConstraintConfiguration;
+  bool constraintPreparationValid{false};
+  PreparationAccounting requiredPreparation;
+  uint64_t preparationBuilds{0}, preparationReuses{0};
+  uint64_t preparationSkippedFamilies{0}, preparationVisitedRows{0};
+  struct CouplingSeedStorage {
+    std::vector<uint64_t> sizes, ids;
+  };
+  // 中文：不同执行组不可共享可写seed；同一实例／组／回调仅复用容量。
+  // Different groups never share writable seeds. Reuse capacity only within
+  // the same instance/group/callback, checking the exact declared sizes.
+  std::map<std::pair<uint64_t, uint64_t>,
+           std::map<JacobianFunction, CouplingSeedStorage>>
+      constraintSeedStorage;
   std::map<uint64_t, uint64_t> activeConstraintStateSets;
   std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint64_t>
       epochRuntimeExecutionGroupIds;
@@ -815,6 +1054,8 @@ private:
     std::string phase;
   };
 
+  // 中文：切基失败必须回到同一已接受物理点，不能从失败试探继续推进。
+  // English: A failed switch must restore the same accepted physical point before integration can resume.
   struct AcceptedConstraintCheckpoint {
     bool valid{false};
     realtype time{0};
@@ -823,10 +1064,16 @@ private:
     std::vector<std::vector<realtype>> modelVariables;
     realtype stepSize{0};
     int order{1};
+    ModelEventsRegistryV1::State relations;
+    std::vector<uint8_t> eventModelState;
   };
 
   std::optional<PendingBasisSwitch> pendingBasisSwitch;
   AcceptedConstraintCheckpoint acceptedConstraintCheckpoint;
+  // Immutable for the entire physical event. The ordinary checkpoint is the
+  // private iteration/candidate recovery point until that event is committed.
+  // 中文：同刻事件入口独立于可变的迭代恢复点；指针仅在事件调用栈内有效。
+  const AcceptedConstraintCheckpoint *physicalEventEntry{nullptr};
   bool evaluatingBasisCandidate{false};
   bool expectedConstraintFailure{false};
   uint64_t basisEpoch{0};
@@ -846,6 +1093,20 @@ private:
   bool verifyFirstOrderAfterReInit{false};
   IDARestartRecoveryState restartRecovery;
   SolverDiscontinuityCoordinator discontinuityCoordinator;
+  ModelEventsRegistryV1 modelEvents;
+  bool modelEventsRegistrationValid{true};
+  bool modelEventsFailed{false};
+  bool modelEventConsistencyActive{false};
+  bool continuousEventSideEntered{false};
+  struct PendingModelEvent {
+    realtype time;
+    std::vector<int> crossings;
+    std::vector<std::pair<JacobianColumn, double>> outputWarmStart;
+  };
+  // 中文：超出当前输出请求的根暂不发表。较早的输出仍使用积分历史和事件前检查点。
+  // A root beyond the current output request remains private. IDA history and
+  // the pre-event checkpoint serve earlier output requests before publication.
+  std::optional<PendingModelEvent> pendingModelEvent;
 
   // 中文：probe 汇总与求解控制解耦，关闭 probe 时不改变 IDA stepping 模式或
   // constraint 数学路径。
@@ -875,9 +1136,11 @@ private:
   uint64_t scalarEquationsNumber{0};
   uint64_t nonZeroValuesNumber{0};
 
+  // 中文：数组方程的实际迭代域。
   // The iteration ranges of the vectorized equations.
   std::vector<MultidimensionalRange> equationRanges;
 
+  // 中文：按方程登记顺序保存残差入口。
   // The residual functions associated with the equations.
   // The i-th position contains the pointer to the residual function of the
   // i-th equation.
@@ -900,7 +1163,6 @@ private:
     uint64_t count{0};
     std::vector<Variable> variables;
     std::vector<uint64_t> offsets;
-    std::vector<int64_t> columnColors;
     std::vector<std::vector<uint64_t>> colors;
     // 中文：记录原物理行及条目索引，不改变矩阵布局。
     // Original physical row and entry index; no matrix layout changes.
@@ -929,10 +1191,16 @@ private:
   kinsol::ScalarBlockPlan::Budget scalarPolynomialBudget;
   bool scalarPolynomialLimitRead{false};
   bool scalarPolynomialRegistrationValid{true};
-  bool batchJacobianRegistrationValid{true};
+  // 中文：登记有效性覆盖雅可比回调、可选批量元数据与必需的独立种子。
+  // Shared validity of the Jacobian callback registry, including optional
+  // batch metadata and required independent-seed bindings.
+  bool jacobianRegistrationValid{true};
   uint64_t batchAnalysisWork{1000000}, batchAnalysisStorage{16000000};
   bool batchAnalysisLimitRead{false};
+  std::set<Equation> declinedBatchJacobians;
   std::vector<double> batchDirection, batchValues, batchBaseline;
+  // 中文：准备值只在同一雅可比遍历的已证纯族之间共享。
+  // English: Share prepared values only across certified pure families in one Jacobian sweep.
   struct BatchPreparedGroup {
     const void *identity;
     std::vector<double> values;
@@ -940,15 +1208,32 @@ private:
   };
   std::vector<BatchPreparedGroup> batchPreparedGroups;
   bool batchPreparedScopeActive{false};
+  // 中文：仅在私有预测试探期间启用worker回调异常转换；不跨调用保存数值。
+  // Translate worker exceptions during a private predictor trial only.
+  bool preparingInitialAlgebraicPredictor{false};
   bool batchPreparedAcrossFamilies{false};
   bool prepareBatchPrimalStorage();
 
+  // 中文：按方程组织偏导回调，每个条目对应实际参与的一列变量。
   // The jacobian functions associated with the equations.
   // The i-th position contains the list of partial derivative functions of
   // the i-th equation. The j-th function represents the function to
   // compute the derivative with respect to the j-th variable.
-  std::vector<std::vector<JacobianFunctionDescriptor>> jacobianFunctions;
+  struct JacobianEquationCallbacks : std::vector<JacobianFunctionDescriptor> {
+    using std::vector<JacobianFunctionDescriptor>::vector;
+    std::map<Variable, MarcoIDAJacobianSeedsV1> independentSeeds;
+    bool independentSeedsFrozen{false};
+  };
+  // Metadata belongs to its existing equation/legacy-callback directory.
+  // Extend heap-owned rows, not the public C++ instance object's layout.
+  // 中文：扩展原目录行的私有堆载荷，保留旧实例尺寸及所有旧成员偏移。
+  std::vector<JacobianEquationCallbacks> jacobianFunctions;
+  static_assert(sizeof(decltype(jacobianFunctions)) ==
+                sizeof(std::vector<std::vector<JacobianFunctionDescriptor>>));
+  static_assert(alignof(decltype(jacobianFunctions)) ==
+                alignof(std::vector<std::vector<JacobianFunctionDescriptor>>));
 
+  // 中文：标记实例是否获知变量访问信息。
   // Whether the IDA instance is informed about the accesses to the
   // variables.
   bool precomputedAccesses{false};
@@ -959,13 +1244,16 @@ private:
       std::pair<Variable, MultidimensionalRange>;
   std::vector<std::vector<VariableRangeAccess>> variableRangeAccesses;
 
+  // 中文：各数组变量在扁平变量向量中的起点。
   // The offset of each array variable inside the flattened variables
   // vector.
   std::vector<uint64_t> variableOffsets;
 
+  // 中文：各数组变量的维度。
   // The dimensions list of each array variable.
   std::vector<VariableDimensions> variablesDimensions;
 
+  // 中文：各数组方程在扁平方程向量中的起点。
   // The offset of each array equation inside the flattened equations
   // vector.
   std::vector<uint64_t> equationOffsets;
@@ -981,12 +1269,14 @@ private:
   N_Vector variablesVector{nullptr};
   N_Vector derivativesVector{nullptr};
 
+  // 中文：逐标量标记角色，零为代数变量，一为状态。
   // The vector stores whether each scalar variable is an algebraic or a
   // state one.
   // 0 = algebraic
   // 1 = state
   N_Vector idVector{nullptr};
 
+  // 中文：每个标量变量实际使用的容差。
   // The tolerance for each scalar variable.
   N_Vector tolerancesVector{nullptr};
 
@@ -995,6 +1285,7 @@ private:
 
   SUNMatrix sparseMatrix{nullptr};
 
+  // 中文：雅可比按标量方程存行，每项由独立变量的列号及对应偏导值组成。
   // Support structure for the computation of the jacobian matrix.
   // The outer vector has a number of elements equal to the scalar number
   // of equations. Each of them represents a row of the matrix and consists
@@ -1006,13 +1297,14 @@ private:
 
   SUNLinearSolver linearSolver{nullptr};
 
-  std::vector<VariableGetter> algebraicAndStateVariablesGetters;
-  std::vector<VariableSetter> algebraicAndStateVariablesSetters;
+  std::vector<BoundRead> algebraicAndStateVariablesGetters;
+  std::vector<BoundWrite> algebraicAndStateVariablesSetters;
   std::vector<VariableGetter> variableNominalGetters;
 
-  std::vector<VariableGetter> derivativeVariablesGetters;
-  std::vector<VariableSetter> derivativeVariablesSetters;
+  std::vector<BoundRead> derivativeVariablesGetters;
+  std::vector<BoundWrite> derivativeVariablesSetters;
 
+  // 中文：从 IDA 变量位置映射到状态位置。
   // Mapping from the IDA variable position to state variables position.
   std::map<Variable, size_t> stateVariablesMapping;
 
@@ -1022,11 +1314,10 @@ private:
   // Memory pool ID.
   uint64_t memoryPoolId;
 
-  // The list of chunks the threads will process. Each thread elaborates
-  // one chunk at a time.
-  // The information is computed only once during the initialization to
-  // save time during the actual simulation.
-  std::vector<ThreadEquationsChunk> threadEquationsChunks;
+  // One caller binding per nonlocal family. A tile never aliases AD scratch.
+  // 每个当前外层族只有一份调用者工作区，区间任务不写方向缓冲。
+  std::vector<DirectFamily> directFamilies;
+
 };
 } // namespace marco::runtime::sundials::ida
 
@@ -1045,6 +1336,9 @@ RUNTIME_FUNC_DECL(idaCalcIC, void, PTR(void))
 RUNTIME_FUNC_DECL(idaStep, void, PTR(void))
 
 RUNTIME_FUNC_DECL(idaFree, void, PTR(void))
+
+RUNTIME_FUNC_DECL(idaSetModelEventsV1, void, PTR(void), PTR(void))
+RUNTIME_FUNC_DECL(idaModelEventTruthV1, bool, PTR(void), uint64_t, uint64_t, bool)
 
 RUNTIME_FUNC_DECL(idaSetStartTime, void, PTR(void), double)
 

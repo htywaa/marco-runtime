@@ -1,3 +1,6 @@
+// 中文：对同一物理时刻区分已拒绝的转换和已访问的完整配置，防止事件循环。
+// English: Track rejected transitions separately from visited configurations to detect cycles at a single time.
+
 #include "marco/Runtime/Solvers/SUNDIALS/DiscontinuityCoordinator.h"
 #include <tuple>
 
@@ -30,6 +33,7 @@ void SolverDiscontinuityCoordinator::beginPhysicalTime(
   }
   if (visitedConfigurations.empty()) {
     visitedConfigurations.insert(acceptedConfiguration);
+    currentConfiguration = acceptedConfiguration;
   }
 }
 
@@ -65,6 +69,7 @@ SolverDiscontinuityCoordinator::commit(
   }
   committedTransactions.insert(transaction);
   visitedConfigurations.insert(configuration);
+  currentConfiguration = configuration;
   ++superdenseIndex;
   return CommitResult::Committed;
 }

@@ -2,10 +2,12 @@
 
 #include "marco/Runtime/Solvers/IDA/Instance.h"
 #include "marco/Runtime/Solvers/KINSOL/SparseNonlinearSystem.h"
+#include "../lib/Solvers/KINSOL/CurrentNumericalFactor.h"
 #include "marco/Runtime/Simulation/Options.h"
 #include "gtest/gtest.h"
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 using marco::runtime::sundials::kinsol::SparseNonlinearSystem;
 using marco::runtime::sundials::ida::composeExecutionGroupDerivative;
@@ -27,6 +29,56 @@ void setDiagonal(SUNMatrix matrix, const std::vector<double> &diagonal) {
     columns[i] = static_cast<sunindextype>(i);
     values[i] = diagonal[i];
   }
+}
+
+TEST(SparseNonlinearSystemTest, CurrentFactorDoesNotFreezeNumericalZeros) {
+  using namespace marco::runtime::sundials::kinsol;
+  constexpr sunindextype n=512;
+#if SUNDIALS_VERSION_MAJOR >= 6
+  SUNContext ctx=nullptr;
+  ASSERT_EQ(SUNContext_Create(nullptr,&ctx),0);
+  auto a=SUNSparseMatrix(n,n,n*n,CSR_MAT,ctx);
+  auto b=N_VNew_Serial(n,ctx);
+  auto s=SUNLinSol_KLU(b,a,ctx);
+#else
+  auto a=SUNSparseMatrix(n,n,n*n,CSR_MAT);
+  auto b=N_VNew_Serial(n);
+  auto s=SUNLinSol_KLU(b,a);
+#endif
+  auto x=N_VClone(b);
+  current_factor::attach(s,n,n*n-1);
+  ASSERT_EQ(s->ops->setup,SUNLinSolSetup_KLU);
+  current_factor::attach(s,n,n*n);
+  ASSERT_EQ(s->ops->setup,current_factor::setup);
+  ASSERT_EQ(SUNLinSolInitialize(s),0);
+  auto *rp=SUNSparseMatrix_IndexPointers(a);
+  auto *ci=SUNSparseMatrix_IndexValues(a);
+  auto *v=SUNSparseMatrix_Data(a);
+  for (int shift : {0,1,0}) {
+    for (int i=0;i<n;++i) {
+      rp[i]=i*n;
+      N_VGetArrayPointer(b)[i]=i+1;
+      for (int j=0;j<n;++j) {
+        ci[i*n+j]=j;
+        v[i*n+j]=j==(i+shift)%n ? 2.0 : -0.0;
+      }
+    }
+    rp[n]=n*n;
+    ASSERT_EQ(SUNLinSolSetup(s,a),0);
+    EXPECT_EQ(SUNSparseMatrix_NNZ(a),n*n);
+    EXPECT_TRUE(std::signbit(v[n-1]));
+    ASSERT_EQ(SUNLinSolSolve(s,a,x,b,0),0);
+    for (int i=0;i<n;++i)
+      EXPECT_EQ(N_VGetArrayPointer(x)[(i+shift)%n],0.5*(i+1));
+  }
+  v[n*n-1]=NAN;
+  EXPECT_NE(SUNLinSolSetup(s,a),0);
+  v[n*n-1]=0;
+  EXPECT_NE(SUNLinSolSetup(s,a),0);
+  SUNLinSolFree(s); N_VDestroy(x); N_VDestroy(b); SUNMatDestroy(a);
+#if SUNDIALS_VERSION_MAJOR >= 6
+  SUNContext_Free(&ctx);
+#endif
 }
 
 TEST(SparseNonlinearSystemTest, NonlinearIterationsBelongToEachSolve) {
@@ -52,6 +104,173 @@ TEST(SparseNonlinearSystemTest, NonlinearIterationsBelongToEachSolve) {
   ASSERT_EQ(system.solve(4), SparseNonlinearSystem::SolveStatus::Success);
   EXPECT_EQ(system.getLastSolveFlag(), KIN_INITIAL_GUESS_OK);
   EXPECT_EQ(system.getLastNonlinearIterations(), 0u);
+}
+
+TEST(SparseNonlinearSystemTest, ExternalOriginalJacobianSharesEstimatorWithoutChangingSolverState) {
+  uint64_t calls=0;
+  SparseNonlinearSystem system({1,1,1e-12,1e-12,100,true,true},
+      [&](N_Vector x,N_Vector f) {++calls;N_VGetArrayPointer(f)[0]=2*N_VGetArrayPointer(x)[0]-4;return 0;},
+      [&](N_Vector,N_Vector,SUNMatrix j) {++calls;setDiagonal(j,{2});return 0;});
+  ASSERT_TRUE(system.initialize());
+  ASSERT_EQ(system.solve(0),SparseNonlinearSystem::SolveStatus::Success);
+  ASSERT_TRUE(system.factorize(0));
+  const uint64_t before=calls;
+  const std::vector<sunindextype> rows{0,2,4,6},columns{0,2,0,1,1,2};
+  const std::vector<double> values{1,-1e15,-1e-15,1,1,1},scales{1,1,1};
+  SparseNonlinearSystem::ScaledJacobianView view{3,6,rows.data(),columns.data(),
+      values.data(),scales.data(),scales.data()};
+  SparseNonlinearSystem::ConditionEstimate estimate;
+  for (uint64_t denseLimit : {0u,64u}) {
+    ASSERT_TRUE(system.estimateScaledSubmatrixCondition(view,{0,1,2},{0,1,2},estimate,denseLimit));
+    EXPECT_TRUE(estimate.rankDeficient || estimate.oneNormCondition>1e12);
+  }
+  ASSERT_TRUE(system.estimateScaledSubmatrixCondition(view,{2},{2},estimate));
+  EXPECT_NEAR(estimate.oneNormCondition,1,1e-12);
+  EXPECT_EQ(calls,before); // No residual/Jacobian reevaluation or model writes.
+  std::vector<double> response;
+  ASSERT_TRUE(system.solveFactorized({6},response));
+  EXPECT_DOUBLE_EQ(response[0],3); // Original 1x1 factorization remains valid.
+  ASSERT_TRUE(system.estimateScaledSubmatrixCondition({0},{0},estimate));
+  EXPECT_NEAR(estimate.oneNormCondition,1,1e-12);
+  EXPECT_EQ(calls,before);
+}
+
+TEST(SparseNonlinearSystemTest, StructuralDiagonalUsesSameRankAndScaleAsFullRows) {
+  SparseNonlinearSystem system({1,1,1e-12,1e-12,100,true,true},
+      [](N_Vector,N_Vector f) {N_VGetArrayPointer(f)[0]=0;return 0;},
+      [](N_Vector,N_Vector,SUNMatrix j) {setDiagonal(j,{1});return 0;});
+  ASSERT_TRUE(system.initialize());
+  for (uint64_t n : {1u,3u,16u,17u,56u}) {
+    std::vector<double> vals(n),x(n),f(n),all(n*n);
+    std::vector<sunindextype> rows(n+1),full(n+1),diag(n),cols(n*n);
+    std::vector<uint64_t> order(n);
+    for (uint64_t i=0;i<n;++i) {
+      x[i]=i+1.5; f[i]=(n-i)*2.25;
+      order[i]=n-1-i; rows[i+1]=i+1; full[i+1]=(i+1)*n;
+      diag[i]=i;
+      vals[i]=i%2 ? -2 : 3;
+      for (uint64_t j=0;j<n;++j) cols[i*n+j]=j;
+      all[i*n+i]=vals[i];
+    }
+    for (double pivot : {2.1,0.,-1e-16}) {
+      vals[n/2]=all[(n/2)*(n+1)]=pivot;
+      SparseNonlinearSystem::ScaledJacobianView direct{n,n,rows.data(),diag.data(),
+          vals.data(),x.data(),f.data()};
+      SparseNonlinearSystem::ScaledJacobianView wide{n,n*n,full.data(),cols.data(),
+          all.data(),x.data(),f.data()};
+      SparseNonlinearSystem::ConditionEstimate a,b;
+      ASSERT_TRUE(system.estimateScaledSubmatrixCondition(direct,order,order,a,64));
+      ASSERT_TRUE(system.estimateScaledSubmatrixCondition(wide,order,order,b,64));
+      EXPECT_EQ(a.minimumPivot,b.minimumPivot);
+      EXPECT_EQ(a.maximumPivot,b.maximumPivot);
+      EXPECT_EQ(a.rank,b.rank);
+      EXPECT_EQ(a.rankDeficient,b.rankDeficient);
+      EXPECT_EQ(a.rankDeficient,pivot!=2.1);
+      EXPECT_EQ(a.oneNormCondition,b.oneNormCondition);
+      EXPECT_EQ(a.reciprocalCondition,b.reciprocalCondition);
+    }
+  }
+}
+
+TEST(SparseNonlinearSystemTest, SparseConditionRetainsPermutedLocalColumnAndRowOrders) {
+  SparseNonlinearSystem system({1,1,1e-12,1e-12,100,true,true},
+      [](N_Vector,N_Vector f) {N_VGetArrayPointer(f)[0]=0;return 0;},
+      [](N_Vector,N_Vector,SUNMatrix j) {setDiagonal(j,{1});return 0;});
+  ASSERT_TRUE(system.initialize());
+  // Selected matrix in caller order is [[3,1],[0,2]], cond_1 = 2.
+  const std::vector<sunindextype> rp{0,2,3,6}, ci{0,2,1,0,1,2};
+  std::vector<double> a{2,0,5,1,7,3}, scales(3,1);
+  SparseNonlinearSystem::ScaledJacobianView v{3,6,rp.data(),ci.data(),
+      a.data(),scales.data(),scales.data()};
+  SparseNonlinearSystem::ConditionEstimate e;
+  ASSERT_TRUE(system.estimateScaledSubmatrixCondition(v,{2,0},{2,0},e,0));
+  EXPECT_TRUE(e.sparseEstimator);
+  EXPECT_FALSE(e.rankDeficient);
+  EXPECT_EQ(e.rank,2u);
+  EXPECT_NEAR(e.oneNormCondition,2,1e-12);
+  a[0]=0;
+  ASSERT_TRUE(system.estimateScaledSubmatrixCondition(v,{2,0},{2,0},e,0));
+  EXPECT_TRUE(e.rankDeficient);
+}
+
+TEST(SparseNonlinearSystemTest, SparseHealthTracksPermutationsZerosAndActualValues) {
+  SparseNonlinearSystem system({1,1,1e-12,1e-12,100,true,true},
+      [](N_Vector,N_Vector f) {N_VGetArrayPointer(f)[0]=0;return 0;},
+      [](N_Vector,N_Vector,SUNMatrix j) {setDiagonal(j,{1});return 0;});
+  ASSERT_TRUE(system.initialize());
+  const std::vector<sunindextype> rp{0,2,4}, ci{0,1,0,1};
+  std::vector<double> a{1,0,1,2}, r{1,1}, c{1,1};
+  SparseNonlinearSystem::ScaledJacobianView v{2,4,rp.data(),ci.data(),
+      a.data(),c.data(),r.data()};
+  SparseNonlinearSystem::ConditionEstimate e;
+  auto verify = [&](bool singular) {
+    ASSERT_TRUE(system.estimateScaledSubmatrixCondition(v,{0,1},{0,1},e,0));
+    EXPECT_TRUE(e.sparseEstimator);
+    EXPECT_EQ(singular,e.rankDeficient);
+    if (!singular) EXPECT_EQ(2u,e.rank);
+  };
+  verify(false);
+  auto start=e.oneNormCondition;
+  verify(false);
+  EXPECT_EQ(start,e.oneNormCondition);
+  // The matrix is still full rank. Its scaled infinity norm independently
+  // triggers the existing health rejection even on a repeated factor hit.
+  a[0]=1e16;
+  verify(true);
+  EXPECT_EQ(e.rank,2u);
+  verify(true);
+  a[0]=1;
+  // Same active pattern, different values and an independent scale change.
+  a[3]=0.01;
+  verify(false);
+  EXPECT_GT(e.oneNormCondition,start);
+  c[1]=0.005;
+  verify(false);
+  EXPECT_EQ(e.oneNormCondition,start);
+  // Equal number of nonzeros, different rows/columns. Then a singular
+  // matrix on an unchanged pattern, then recovery on that same pattern.
+  c[1]=1;
+  a[1]=1; a[2]=0; a[3]=2;
+  verify(false);
+  a[2]=1;
+  verify(false);
+  a[3]=1;
+  verify(true);
+  a[3]=2;
+  verify(false);
+  EXPECT_FALSE(system.estimateScaledSubmatrixCondition(v,{0,0},{0,1},e,0));
+  a[1]=std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(system.estimateScaledSubmatrixCondition(v,{0,1},{0,1},e,0));
+  a[1]=0;
+  verify(false);
+  EXPECT_EQ(start,e.oneNormCondition);
+}
+
+TEST(SparseNonlinearSystemTest, InvalidExternalCSRAndScalesAreRejectedBeforeUse) {
+  SparseNonlinearSystem system({1,1,1e-12,1e-12,100,true,true},
+      [](N_Vector,N_Vector f) {N_VGetArrayPointer(f)[0]=0;return 0;},
+      [](N_Vector,N_Vector,SUNMatrix j) {setDiagonal(j,{1});return 0;});
+  const sunindextype row[2]={0,1},column[1]={0};
+  const double value[1]={1};
+  SparseNonlinearSystem::ScaledJacobianView before{1,1,row,column,value,value,value};
+  SparseNonlinearSystem::ConditionEstimate unused;
+  EXPECT_FALSE(system.estimateScaledSubmatrixCondition(before,{0},{0},unused));
+  ASSERT_TRUE(system.initialize());
+  for (unsigned kind=0;kind<5;++kind) {
+    std::vector<sunindextype> rows{0,1,2},columns{0,1};
+    std::vector<double> values{1,1},scales{1,1};
+    switch(kind) {
+    case 0:rows[1]=999;break;
+    case 1:columns[0]=-1;break;
+    case 2:columns[1]=2;break;
+    case 3:scales[0]=0;break;
+    case 4:values[0]=std::numeric_limits<double>::infinity();break;
+    }
+    SparseNonlinearSystem::ScaledJacobianView view{2,2,rows.data(),columns.data(),
+        values.data(),scales.data(),scales.data()};
+    SparseNonlinearSystem::ConditionEstimate estimate;
+    EXPECT_FALSE(system.estimateScaledSubmatrixCondition(view,{0},{0},estimate));
+  }
 }
 
 TEST(SparseNonlinearSystemTest, SmallStepWithoutResidualConvergenceIsRecoverable) {
@@ -159,7 +378,7 @@ TEST(SparseNonlinearSystemTest, PassiveStatisticsPreserveCallsAndFactorReuse) {
   }
 }
 
-TEST(SparseNonlinearSystemTest, LocalToleranceQualificationDependsOnEquationScale) {
+TEST(SparseNonlinearSystemTest, LocalToleranceQualifiesAcrossEquationScales) {
   for (double variableUnit : {1e-3, 1.0, 1e3}) {
     for (double equationUnit : {1e-12, 1.0, 1e12}) {
       SCOPED_TRACE(::testing::Message() << variableUnit << ", " << equationUnit);
@@ -185,20 +404,12 @@ TEST(SparseNonlinearSystemTest, LocalToleranceQualificationDependsOnEquationScal
         double root = N_VGetArrayPointer(system.getVariablesVector())[0]/variableUnit;
         double scale = system.getResidualScale()[0];
         EXPECT_LE(std::abs(equationUnit*(root*root-4)*scale), 1e-9);
-        if (equationUnit >= 1) {
-          EXPECT_NEAR(root, 2.0, 1e-8);
-          EXPECT_GT(system.getLastNonlinearIterations(), 0u);
-        } else {
-          // The existing max(1,row norm) anchor intentionally does not magnify
-          // a tiny residual. Solver success alone cannot qualify physical
-          // accuracy or justify a universal relaxed-tolerance default.
-          EXPECT_DOUBLE_EQ(scale, 1.0);
-          EXPECT_GT(std::abs(root-2.0), 0.01);
-          if (initial == 3) {
-            EXPECT_EQ(system.getLastSolveFlag(), KIN_INITIAL_GUESS_OK);
-            EXPECT_EQ(system.getLastNonlinearIterations(), 0u);
-          }
-        }
+        // The frozen derivative at x=3, weighted by the variable nominal,
+        // has norm 18*equationUnit even for a tiny dimensioned equation.
+        EXPECT_NEAR(scale * equationUnit, 1.0 / 18.0, 1e-15);
+        EXPECT_NEAR(root, 2.0, 1e-8);
+        EXPECT_GT(system.getLastNonlinearIterations(), 0u);
+        EXPECT_NE(system.getLastSolveFlag(), KIN_INITIAL_GUESS_OK);
       }
     }
   }
@@ -418,6 +629,73 @@ TEST(SparseNonlinearSystemTest, CallbackFailureIsFatal) {
 
   EXPECT_EQ(system.solve(0),
             SparseNonlinearSystem::SolveStatus::FatalFailure);
+}
+
+TEST(SparseNonlinearSystemTest, PositiveInitialCallbackIsRecoverableAndDoesNotPoisonNextSolve) {
+  int fault=1;
+  SparseNonlinearSystem system({1,1,1e-12,1e-14,100,true,true},
+      [&](N_Vector x,N_Vector f) {
+        if (fault) return fault;
+        N_VGetArrayPointer(f)[0]=N_VGetArrayPointer(x)[0]-1;return 0;
+      },[](N_Vector,N_Vector,SUNMatrix j){setDiagonal(j,{1});return 0;});
+  EXPECT_EQ(system.solve(0),SparseNonlinearSystem::SolveStatus::RecoverableFailure);
+  EXPECT_EQ(system.getLastSolveFlag(),KIN_FIRST_SYSFUNC_ERR);
+  fault=0;ASSERT_EQ(system.solve(0),SparseNonlinearSystem::SolveStatus::Success);
+  EXPECT_NEAR(N_VGetArrayPointer(system.getVariablesVector())[0],1,1e-12);
+  fault=-1;EXPECT_EQ(system.solve(0),SparseNonlinearSystem::SolveStatus::FatalFailure);
+}
+
+TEST(SparseNonlinearSystemTest, PositiveTrialCallbackCanRecoverWithinLineSearch) {
+  uint64_t rejected=0;
+  SparseNonlinearSystem system({1,1,1e-12,1e-14,100,true,true},
+      [&](N_Vector x,N_Vector f) {
+        double value=N_VGetArrayPointer(x)[0];
+        if (value>3) {++rejected;return 1;}
+        N_VGetArrayPointer(f)[0]=value*value-2;return 0;
+      },[](N_Vector x,N_Vector,SUNMatrix j){setDiagonal(j,{2*N_VGetArrayPointer(x)[0]});return 0;});
+  ASSERT_TRUE(system.initialize());N_VGetArrayPointer(system.getVariablesVector())[0]=.1;
+  ASSERT_EQ(system.solve(0),SparseNonlinearSystem::SolveStatus::Success);
+  // The residual admits both real roots; an initial guess is not a promise
+  // that KINSOL will select a particular branch.
+  // 中文：方程允许正负两根，初猜不是指定根分支的语言契约。
+  EXPECT_GT(rejected,0u);EXPECT_NEAR(std::abs(N_VGetArrayPointer(system.getVariablesVector())[0]),std::sqrt(2.),1e-12);
+}
+
+TEST(SparseNonlinearSystemTest, ExceptionsLeaveCBeforeOwnerRecovery) {
+  int fault = 0;
+  SparseNonlinearSystem system(
+      {1, 1, 1e-12, 1e-14, 100, true, true},
+      [&](N_Vector variables, N_Vector residuals) {
+        N_VGetArrayPointer(residuals)[0] =
+            N_VGetArrayPointer(variables)[0] - 3;
+        if (fault == 1)
+          throw std::runtime_error("residual witness");
+        return KIN_SUCCESS;
+      },
+      [&](N_Vector, N_Vector, SUNMatrix jacobian) {
+        setDiagonal(jacobian, {1});
+        if (fault == 2)
+          throw std::runtime_error("Jacobian witness");
+        return KIN_SUCCESS;
+      });
+  ASSERT_TRUE(system.initialize());
+  for (int kind : {1, 2}) {
+    fault = 0;
+    ASSERT_TRUE(system.factorize(0));
+    std::vector<double> response;
+    ASSERT_TRUE(system.solveFactorized({7}, response));
+    EXPECT_EQ(response, (std::vector<double>{7}));
+    fault = kind;
+    EXPECT_THROW(system.factorize(1), std::runtime_error);
+    // 中文：错误回调不能留下此前成功分解可用的假象。
+    // A failed callback must invalidate even a previously valid factorization.
+    EXPECT_FALSE(system.solveFactorized({7}, response));
+    N_VGetArrayPointer(system.getVariablesVector())[0] = -5;
+    EXPECT_THROW(system.solve(1), std::runtime_error);
+    fault = 0;
+    ASSERT_EQ(system.solve(2), SparseNonlinearSystem::SolveStatus::Success);
+    EXPECT_NEAR(N_VGetArrayPointer(system.getVariablesVector())[0], 3, 1e-12);
+  }
 }
 
 TEST(SparseNonlinearSystemTest, ScratchReusePreservesTrialsAndNestedInstances) {

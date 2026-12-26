@@ -1,3 +1,5 @@
+// 中文：把生成模型的数组、访问关系和方程回调绑定到 KINSOL 的标量布局，数值求解由共享稀疏内核负责。
+// English: Bind generated arrays, accesses and equation callbacks to KINSOL's scalar layout. The shared sparse kernel owns the numerical solve.
 #ifndef MARCO_RUNTIME_SOLVERS_KINSOL_INSTANCE_H
 #define MARCO_RUNTIME_SOLVERS_KINSOL_INSTANCE_H
 
@@ -7,7 +9,7 @@
 #include "marco/Runtime/Solvers/KINSOL/SparseNonlinearSystem.h"
 #include "marco/Runtime/Solvers/KINSOL/ScalarBlockSolver.h"
 #include "marco/Runtime/Solvers/IDA/C2KernelV1.h"
-#include "marco/Runtime/Solvers/SUNDIALS/Instance.h"
+#include "marco/Runtime/Solvers/SUNDIALS/BoundVariable.h"
 #include "nvector/nvector_serial.h"
 #include "sundials/sundials_config.h"
 #include "sundials/sundials_types.h"
@@ -23,15 +25,18 @@
 
 namespace marco::runtime::sundials::ida {
 class IDAInstance;
+struct BoundRegistration;
 }
 
 namespace marco::runtime::sundials::kinsol {
 
+// 中文：残差回调由方程下标定位一个标量行。
 /// Signature of residual functions.
 /// The 1st argument is a pointer to the list of equation indices.
 /// The result is the residual value.
 using ResidualFunction = double (*)(const int64_t *);
 
+// 中文：偏导回调按行列下标取值，并借用指定内存池中登记的种子。
 /// Signature of Jacobian functions.
 /// The 1st argument is a pointer to the list of equation indices.
 /// The 2nd argument is a pointer to the list of variable indices.
@@ -54,16 +59,19 @@ using TimedJacobianFunction = double (*)(double, const int64_t *,
 using TimedResidualPostprocessor =
     std::function<bool(double, double *, uint64_t)>;
 
+// 中文：描述符将每个偏导入口与所需种子的元素数绑定。
 /// A descriptor of a Jacobian function is a pair of value consisting in:
 ///  - the function pointer
 ///  - the number of elements of each AD seed
 using JacobianFunctionDescriptor =
     std::pair<JacobianFunction, std::vector<uint64_t>>;
 
+// 中文：缓冲编号仅在相应种子所属的内存池内有效。
 /// A map indicating the IDs of the buffers living inside the memory pool to
 /// be used as AD seeds for each Jacobian function.
 using JacobianSeedsMap = std::map<uintptr_t, std::vector<uint64_t>>;
 
+// 中文：工作块包含方程编号、左闭右开的下标范围和本块求偏导时使用的种子映射。
 /// A chunk of equations to be processed by a thread while computing the
 /// residual values or partial derivatives.
 /// A chunk is composed of:
@@ -83,6 +91,7 @@ enum class EquationsParallelIterationKind { Residuals, Jacobian };
 /// and observe its TLS. Multiple workers keep pool-thread execution. This does
 /// not make one solver instance concurrently callable or reentrant.
 class KINSOLInstance {
+  friend struct ida::BoundRegistration;
 public:
   /// 中文：RecoverableFailure 仅表示当前 IDA 试探点不可解；FatalFailure 表示
   /// callback、结构或资源错误，调用者不得继续缩步掩盖。
@@ -102,6 +111,7 @@ public:
   bool setVariableNominalGetter(Variable variable,
                                 VariableGetter nominalGetter);
 
+  // 中文：登记方程及 KINSOL 所处理的索引范围。
   /// Add the information about an equation that is handled by KINSOL.
   Equation addEquation(const int64_t *ranges, uint64_t rank,
                        const char *stringRepresentation);
@@ -109,6 +119,17 @@ public:
   void addVariableAccess(Equation equation, Variable variableIndex,
                          AccessFunction accessFunction);
 
+  enum class RangeAccessRegistration { Registered, InvalidInput, ResourceLimit };
+  /// 中文：内部IDA桥接复用已登记的块内范围；沿原实例owner预算预付复制，
+  ///       不新增C ABI。范围是稀疏依赖上界，不授予配对或数值缓存权威。
+  /// Internal IDA transport of a registered block-local range. Charge copies
+  /// to the existing owner before allocation; no new C ABI. A range bounds
+  /// sparse dependencies, never matching or numerical cache validity.
+  RangeAccessRegistration addVariableRangeAccess(
+      Equation equation, Variable variable, const MultidimensionalRange &range,
+      ScalarBlockPlan::Budget &budget);
+
+  // 中文：为指定方程绑定残差入口。
   /// Add the function pointer that computes the residual value of an
   /// equation.
   void setResidualFunction(Equation equationIndex,
@@ -119,6 +140,7 @@ public:
 
   void setTimedResidualPostprocessor(TimedResidualPostprocessor callback);
 
+  // 中文：为方程与变量的组合登记偏导入口。
   /// Add the function pointer that computes a partial derivative of an
   /// equation.
   void addJacobianFunction(Equation equationIndex, Variable variableIndex,
@@ -129,6 +151,7 @@ public:
                                 TimedJacobianFunction jacobianFunction,
                                 uint64_t numOfSeeds, uint64_t *seedSizes);
 
+  // 中文：基于已登记的方程系统准备 KINSOL 所需对象，初始化失败时不得进入求解。
   /// Instantiate and initialize all the classes needed by KINSOL in order to
   /// solve the given system of equations. It also sets optional simulation
   /// parameters for KINSOL.
@@ -165,6 +188,13 @@ public:
   bool solve(realtype time);
 
   bool solve(realtype time, bool enableLineSearch);
+
+  /// 中文：事务恢复只复用布局／容量。丢弃旧trial的残差／分解资格，
+  /// 不重设nominal尺度、注册、累计统计或模型值。
+  /// English: A transaction may retain layout/capacity, never the previous
+  /// trial's residual/factorization authority. Preserve nominal scaling,
+  /// registration, cumulative statistics and model values.
+  void invalidateTrialState();
 
   /// 中文：外层 IDA 事务负责回滚，失败回调的 trial 值先保留给 condition 检查；独立 solve() 则在返回 false 前恢复注册未知量。
   /// The enclosing IDA transaction owns rollback: failed callback trial values
@@ -234,6 +264,7 @@ public:
 
   uint64_t getAnchorNominalScalars() const { return anchorNominalScalars; }
 
+  // 中文：KINSOL 通过用户数据取回所属实例，按登记的方程计算系统残差。
   /// KINSOLResFn user-defined residual function, passed to KINSOL through
   /// KINSOLInit. It contains how to compute the Residual Function of the
   /// system, starting from the provided UserData struct, iterating through
@@ -250,6 +281,27 @@ public:
 
 private:
   friend class marco::runtime::sundials::ida::IDAInstance;
+  struct Embedded {};
+  explicit KINSOLInstance(Embedded);
+  unsigned activeWorkers() const {
+    const unsigned requested = threadPool ? threadPool->getNumOfThreads() : 1U;
+    return requested < 8U ? requested : 8U;
+  }
+
+  // 中文：IDA只借用已准备且不可变的原稀疏布局／seed，不另做访问分析。
+  // 初始化尺度的普通入口仍要求原分解；重建入口只求原F/J及相同尺度。
+  // IDA borrows the already prepared immutable layout/seeds, not a second
+  // access analysis. Ordinary anchoring still requires its original
+  // factorization; reconstruction only evaluates original F/J and the SAME scales.
+  bool configureInitializationAnchorScalingImpl(realtype time, bool factorize);
+  using PreparedJacobianVisitor = std::function<bool(
+      uint64_t, Equation, const std::vector<int64_t> &, uint64_t, Variable,
+      const std::vector<uint64_t> &, TimedJacobianFunction, const uint64_t *)>;
+  bool visitPreparedJacobianLayout(const PreparedJacobianVisitor &) const;
+  std::optional<SparseNonlinearSystem::Configuration> getPreparedConfiguration() const {
+    if (!initialized || !nonlinearSystem) return std::nullopt;
+    return nonlinearSystem->configuration;
+  }
 
   // 中文：只有活动 IDA owner 可在同一调用作用域内检查本 epoch 的成功点；认证纯标量回调不能修改参数、外层输入或 basis。
   //       该检查是既有完整 post-solve 健康检查，不是任意模型回调；回执不能跨 trial、失败求解、嵌套求解或函数返回存活。
@@ -269,8 +321,8 @@ private:
 
   SolveStatus solveImpl(realtype time, bool rollbackOnFailure);
   template <bool Generated>
-  SolveStatus solveBody(realtype time, bool rollbackOnFailure);
-  using SolveEntry = SolveStatus (KINSOLInstance::*)(realtype, bool);
+  SolveStatus solveBody(realtype time);
+  using SolveEntry = SolveStatus (KINSOLInstance::*)(realtype);
   SolveEntry solveEntry = &KINSOLInstance::solveBody<false>;
 
   void invalidateAccessLayout();
@@ -298,6 +350,10 @@ private:
 
   std::vector<JacobianColumn>
   computeJacobianColumns(Equation eq, const int64_t *equationIndices) const;
+
+  bool streamAllPairs() const {
+    return !precomputedAccesses && !immutableAccessLayoutRequested;
+  }
 
   void computeNNZ();
 
@@ -339,10 +395,19 @@ private:
   /// }
 
 private:
+  // 中文：只有完整初始化后的实例才能使用已准备的布局。
   // Whether the instance has been inizialized or not.
   bool initialized{false};
 
   struct ImmutableAccessLayout {
+    // 中文：基本登记事实与可选几何缓存共用既有opaque载体，保持Instance
+    // 对象布局／旧公开符号。登记事实在缓存失效后仍有效，销毁实例时释放。
+    // Essential registrations and optional compiled geometry share the old
+    // opaque allocation, preserving Instance layout and existing symbols.
+    // Registrations survive cache invalidation and die with the instance.
+    using RangeAccess = std::pair<Variable, MultidimensionalRange>;
+    std::vector<std::vector<RangeAccess>> ranges;
+    bool compiled{false};
     struct VariableEntry {
       Variable variable;
       std::vector<uint64_t> indices;
@@ -367,6 +432,9 @@ private:
   bool immutableAccessLayoutRequested{false};
   uint64_t layoutWorkLimit{0}, layoutStorageLimit{0};
   std::unique_ptr<ImmutableAccessLayout> accessLayout;
+  bool hasCompiledAccessLayout() const {
+    return accessLayout && accessLayout->compiled;
+  }
   std::vector<ScalarBlockPlan::Row> scalarBlockRows;
   std::vector<TimedResidualFunction> scalarExplicitValues;
   std::unique_ptr<const ScalarBlockPlan> scalarBlockPlan;
@@ -378,11 +446,13 @@ private:
   struct C2KernelState;
   std::unique_ptr<C2KernelState> c2Kernel;
 
+  // 中文：系统规模按标量未知量、标量方程和雅可比非零元分别计数。
   // Model size.
   uint64_t scalarVariablesNumber{0};
   uint64_t scalarEquationsNumber{0};
   uint64_t nonZeroValuesNumber{0};
 
+  // 中文：保存向量方程展开为标量行时使用的迭代范围。
   // The iteration ranges of the vectorized equations.
   std::vector<MultidimensionalRange> equationRanges;
 
@@ -398,6 +468,7 @@ private:
   std::vector<TimedResidualFunction> timedResidualFunctions;
   TimedResidualPostprocessor timedResidualPostprocessor;
 
+  // 中文：偏导按方程、变量两级索引，变量内部的坐标由调用参数区分。
   // The jacobian functions associated with the equations.
   // The i-th position contains the list of partial derivative functions of
   // the i-th equation. The j-th function represents the function to
@@ -420,23 +491,28 @@ private:
   bool quietErrors{false};
   bool initializationAnchorScalingConfigured{false};
 
+  // 中文：标记求解器是否已获知变量访问关系。
   // Whether the IDA instance is informed about the accesses to the
   // variables.
   bool precomputedAccesses{false};
 
   std::vector<VarAccessList> variableAccesses;
 
+  // 中文：各数组变量在扁平未知量向量中的起点。
   // The offset of each array variable inside the flattened variables
   // vector.
   std::vector<uint64_t> variableOffsets;
 
+  // 中文：按变量保留原数组的各轴长度。
   // The dimensions list of each array variable.
   std::vector<VariableDimensions> variablesDimensions;
 
+  // 中文：各数组方程在扁平方程向量中的起点。
   // The offset of each array equation inside the flattened equations
   // vector.
   std::vector<uint64_t> equationOffsets;
 
+  // 中文：雅可比按标量方程行保存，每项对应独立变量的列号及其偏导值。
   // Support structure for the computation of the jacobian matrix.
   // The outer vector has a number of elements equal to the scalar number
   // of equations. Each of them represents a row of the matrix and consists
@@ -453,8 +529,8 @@ private:
   std::unique_ptr<SparseNonlinearSystem> nonlinearSystem;
   std::atomic<uint64_t> scalarResidualCalls{0}, scalarJacobianCalls{0};
 
-  std::vector<VariableGetter> variableGetters;
-  std::vector<VariableSetter> variableSetters;
+  std::vector<BoundRead> variableGetters;
+  std::vector<BoundWrite> variableSetters;
   /// 中文：显式 nominal 与初始化值锚点分开计数，runtime probe 可审计实际尺度来源。
   /// English: Explicit nominals and initialization-value anchors are counted
   /// separately so runtime probes can audit the actual scale source.
@@ -462,12 +538,15 @@ private:
   uint64_t explicitNominalScalars{0};
   uint64_t anchorNominalScalars{0};
 
-  // Thread pool.
-  ThreadPool threadPool;
+  // An IDA-owned private closure shares its caller, never a nested pool.
+  // IDA 本身持有求解器调度权，局部闭包不再复制线程池。
+  std::optional<ThreadPool> threadPool;
 
+  // 中文：解释种子缓冲编号时必须使用所属内存池。
   // Memory pool ID.
   uint64_t memoryPoolId;
 
+  // 中文：初始化时固定工作块布局，每个线程一次处理一块。
   // The list of chunks the threads will process. Each thread elaborates
   // one chunk at a time.
   // The information is computed only once during the initialization to

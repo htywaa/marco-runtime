@@ -1,3 +1,6 @@
+// 中文：显式欧拉驱动负责起点发布与终点截步，避免输出超出指定时域。
+// English: The Euler driver publishes the initial point and clips the last step to the requested horizon.
+
 #include "marco/Runtime/Drivers/EulerForward/Driver.h"
 #include "marco/Runtime/Drivers/EulerForward/CLI.h"
 #include "marco/Runtime/Simulation/Options.h"
@@ -32,6 +35,9 @@ int EulerForward::run() {
     return EXIT_FAILURE;
   }
 
+  // 中文：本后端无需IDA式一致化；保留初始方程求解后的原起点输出。
+  // This backend needs no IDA consistency phase; retain its initial-model row.
+  getSimulation()->getPrinter()->printValues();
   internal::SimulationTime clock(startTime, endTime);
   while (clock.hasNext()) {
     // 中文：非整步终点需要执行最后一个较短步，不能提前退出或越界。

@@ -1,3 +1,6 @@
+// 中文：协调器只记录当前物理时刻的事务历史，候选状态的保存与恢复由调用者负责。
+// English: The coordinator tracks transactions at one physical time. The caller owns checkpoints and rollback.
+
 #ifndef MARCO_RUNTIME_SOLVERS_SUNDIALS_DISCONTINUITYCOORDINATOR_H
 #define MARCO_RUNTIME_SOLVERS_SUNDIALS_DISCONTINUITYCOORDINATOR_H
 
@@ -58,6 +61,7 @@ public:
 
   uint64_t getSuperdenseIndex() const { return superdenseIndex; }
   double getPhysicalTime() const { return physicalTime; }
+  const std::string &getCurrentConfiguration() const { return currentConfiguration; }
   uint64_t getCommittedTransactions() const {
     return committedTransactions.size();
   }
@@ -70,6 +74,7 @@ private:
   /// same instant.
   bool active{false};
   double physicalTime{0};
+  std::string currentConfiguration;
   uint64_t superdenseIndex{0};
   std::set<std::string> visitedConfigurations;
   std::set<SolverDiscontinuityTransaction> rejectedTransactions;

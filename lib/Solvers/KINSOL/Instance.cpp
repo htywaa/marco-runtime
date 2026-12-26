@@ -1,3 +1,5 @@
+// 中文：协调模型登记、并行回调和稀疏非线性求解；方程布局可复用，数值回执只属于当前试探。
+// English: Coordinate registration, parallel callbacks and the sparse nonlinear solve. Layouts may persist, but numerical results belong to one trial.
 #ifdef SUNDIALS_ENABLE
 
 #include "marco/Runtime/Solvers/KINSOL/Instance.h"
@@ -6,6 +8,9 @@
 #include "marco/Runtime/Solvers/KINSOL/Options.h"
 #include "marco/Runtime/Solvers/KINSOL/Profiler.h"
 #include "marco/Runtime/Solvers/KINSOL/SparseNonlinearSystem.h"
+#include "CurrentNumericalFactor.h"
+#include "AllPairsRow.h"
+#include <limits>
 #include "marco/Runtime/Support/MemoryManagement.h"
 #include <algorithm>
 #include <atomic>
@@ -28,21 +33,6 @@ using namespace marco::runtime::sundials::kinsol;
 //===---------------------------------------------------------------------===//
 
 namespace marco::runtime::sundials::kinsol {
-template <typename Callback>
-static double invokeScalarBlockCallback(Callback &&callback) {
-#ifdef THREADS_ENABLE
-  // 中文：保持已有单 worker 直接执行方程体的异常边界。
-  // Match the existing one-worker direct equation body's exception boundary.
-  try {
-    return callback();
-  } catch (...) {
-    std::terminate();
-  }
-#else
-  return callback();
-#endif
-}
-
 static const char *getParallelIterationKindName(
     EquationsParallelIterationKind kind) {
   switch (kind) {
@@ -71,8 +61,13 @@ static void printParallelIterationStats(
   }
 }
 
-KINSOLInstance::KINSOLInstance() {
-  // Initially there is are no variables or equations in the instance.
+KINSOLInstance::KINSOLInstance() : KINSOLInstance(Embedded{}) {
+  threadPool.emplace();
+}
+
+KINSOLInstance::KINSOLInstance(Embedded) {
+  // 中文：变量和方程的归属从登记时开始建立。
+  // No equations or variables are owned until registration.
   variableOffsets.push_back(0);
   equationOffsets.push_back(0);
 
@@ -113,8 +108,8 @@ bool KINSOLInstance::bindC2KernelV1(const MarcoC2KernelV1 &d) {
     return invalid("shape_or_postprocessor");
   for (uint64_t row=0; row<n; ++row) {
     if (getVariableFlatSize(row)!=1 || getEquationFlatSize(row)!=1 ||
-        reinterpret_cast<const void *>(variableGetters[row])!=d.getters[row] ||
-        reinterpret_cast<const void *>(variableSetters[row])!=d.setters[row] ||
+        variableGetters[row].identity()!=d.getters[row] ||
+        variableSetters[row].identity()!=d.setters[row] ||
         reinterpret_cast<const void *>(timedResidualFunctions[row])!=d.residuals[row])
       return invalid("scalar_callback", row);
     for (uint64_t column=0; column<n; ++column) {
@@ -186,12 +181,8 @@ bool KINSOLInstance::certifyC2KernelPoint(realtype time,
       std::memcmp(point->variables.data(),state.values.data(),
                   state.values.size()*sizeof(double))==0;
   if (same) state.residuals=point->residuals;
-  else invokeScalarBlockCallback([&] {
-    state.descriptor.residual(time,~uint64_t(0),state.residuals.data());return 0.;
-  });
-  invokeScalarBlockCallback([&] {
-    state.descriptor.jacobian(time,~uint64_t(0),~uint64_t(0),state.matrix.data());return 0.;
-  });
+  else state.descriptor.residual(time,~uint64_t(0),state.residuals.data());
+  state.descriptor.jacobian(time,~uint64_t(0),~uint64_t(0),state.matrix.data());
   if (marco::runtime::simulation::getOptions().profiling) {
     auto &observation=nonlinearSystem->lastResidualObservation;
     observation={true,true,0,0};
@@ -273,7 +264,15 @@ void KINSOLInstance::invalidateAccessLayout() {
   scalarBlockBudget = nullptr;
   scalarBlockPrepared = false;
   immutableAccessLayoutRequested = false;
-  accessLayout.reset();
+  if (accessLayout && !accessLayout->ranges.empty()) {
+    accessLayout->compiled = false;
+    accessLayout->columns.clear();
+    accessLayout->evaluations.clear();
+    accessLayout->variables.clear();
+    accessLayout->rows.clear();
+  } else {
+    accessLayout.reset();
+  }
 }
 
 bool KINSOLInstance::requestScalarBlockPlan(
@@ -317,6 +316,7 @@ Variable KINSOLInstance::addVariable(uint64_t rank, const uint64_t *dimensions,
     std::cerr << std::endl;
   }
 
+  // 中文：记录变量原形状及其在标量求解向量中的偏移。
   // Add variable offset and dimensions.
   assert(variableOffsets.size() == variablesDimensions.size() + 1);
 
@@ -333,6 +333,7 @@ Variable KINSOLInstance::addVariable(uint64_t rank, const uint64_t *dimensions,
   size_t offset = variableOffsets.back();
   variableOffsets.push_back(offset + flatSize);
 
+  // 中文：读写访问器须与登记的变量布局一致。
   // Store the getter and setter functions.
   variableGetters.push_back(getterFunction);
   variableSetters.push_back(setterFunction);
@@ -384,6 +385,48 @@ bool KINSOLInstance::setVariableNominalGetter(
   return true;
 }
 
+KINSOLInstance::RangeAccessRegistration
+KINSOLInstance::addVariableRangeAccess(
+    Equation equation, Variable variable, const MultidimensionalRange &range,
+    ScalarBlockPlan::Budget &budget) {
+  if (initialized || equation >= getNumOfVectorizedEquations() ||
+      variable >= getNumOfArrayVariables() ||
+      range.size() != getVariableRank(variable))
+    return RangeAccessRegistration::InvalidInput;
+  for (size_t axis = 0; axis < range.size(); ++axis)
+    if (range[axis].begin < 0 || range[axis].end <= range[axis].begin ||
+        static_cast<uint64_t>(range[axis].end) > variablesDimensions[variable][axis])
+      return RangeAccessRegistration::InvalidInput;
+  using RangeAccess = ImmutableAccessLayout::RangeAccess;
+  size_t oldRows = accessLayout ? accessLayout->ranges.size() : 0;
+  size_t rows = std::max<size_t>(oldRows, equation + 1);
+  size_t oldEntries = equation < oldRows
+                          ? accessLayout->ranges[equation].size() : 0;
+  // 中文：包含旧容器迁移及新范围的保守复制费用，使用同一IDA owner账本；
+  //       注册或候选切换不返还额度，失败不留下部分范围登记。
+  // Include existing-container relocation and the incoming range in the
+  // conservative copy charge. The same IDA owner ledger survives candidate
+  // changes; failure neither refunds work nor installs a partial registration.
+  uint64_t work = 1 + rows + oldEntries + range.size();
+  uint64_t bytes = sizeof(ImmutableAccessLayout) +
+                   rows * sizeof(std::vector<RangeAccess>) +
+                   (oldEntries + 1) * sizeof(RangeAccess) +
+                   range.size() * sizeof(Range);
+  if (work > budget.work || bytes > budget.storage)
+    return RangeAccessRegistration::ResourceLimit;
+  budget.work -= work;
+  budget.storage -= bytes;
+  invalidateAccessLayout();
+  if (!accessLayout)
+    accessLayout = std::make_unique<ImmutableAccessLayout>();
+  accessLayout->ranges.resize(rows);
+  auto &entries = accessLayout->ranges[equation];
+  entries.reserve(oldEntries + 1);
+  entries.emplace_back(variable, range);
+  precomputedAccesses = true;
+  return RangeAccessRegistration::Registered;
+}
+
 Equation KINSOLInstance::addEquation(const int64_t *ranges,
                                      uint64_t equationRank,
                                      const char *stringRepresentation) {
@@ -398,6 +441,7 @@ Equation KINSOLInstance::addEquation(const int64_t *ranges,
     std::cerr << std::endl;
   }
 
+  // 中文：由各轴的起止坐标确定当前方程的行域。
   // Add the start and end dimensions of the current equation.
   MultidimensionalRange eqRanges = {};
   uint64_t flatSize = 1;
@@ -575,6 +619,7 @@ bool KINSOLInstance::initialize() {
 
   memoryPoolId = MemoryPoolManager::getInstance().create();
 
+  // 中文：标量变量数决定未知量向量长度。
   // Compute the number of scalar variables.
   scalarVariablesNumber = 0;
 
@@ -582,6 +627,7 @@ bool KINSOLInstance::initialize() {
     scalarVariablesNumber += getVariableFlatSize(var);
   }
 
+  // 中文：展开后的标量方程数用于核对系统维度。
   // Compute the number of scalar equations.
   scalarEquationsNumber = 0;
 
@@ -593,6 +639,7 @@ bool KINSOLInstance::initialize() {
          "Unbalanced system");
 
   if (scalarEquationsNumber == 0) {
+    // 中文：空系统无需进入非线性求解。
     // KINSOL has nothing to solve.
     initialized = true;
     return true;
@@ -644,24 +691,70 @@ bool KINSOLInstance::initialize() {
     }
   }
 
+  if (accessLayout) {
+    for (Equation equation = 0; equation < accessLayout->ranges.size(); ++equation)
+      for (const auto &[variable, range] : accessLayout->ranges[equation]) {
+        (void)range;
+        bool ordinary = equation < jacobianFunctions.size() &&
+                        variable < jacobianFunctions[equation].size() &&
+                        jacobianFunctions[equation][variable].first;
+        bool timed = equation < timedJacobianFunctions.size() &&
+                     variable < timedJacobianFunctions[equation].size() &&
+                     timedJacobianFunctions[equation][variable].first;
+        if (!ordinary && !timed) {
+          std::cerr << "KINSOL is missing a range Jacobian callback for equation "
+                    << equation << " and variable " << variable << std::endl;
+          return false;
+        }
+      }
+  }
+
+  // 中文：模型与求解器之间必须同时具备读取和写回入口。
   // Check that all the getters and setters have been set.
   assert(
       std::none_of(variableGetters.begin(), variableGetters.end(),
-                   [](VariableGetter getter) { return getter == nullptr; }) &&
+                   [](const BoundRead &getter) { return !getter; }) &&
       "Not all the variable getters have been set");
 
   assert(
       std::none_of(variableSetters.begin(), variableSetters.end(),
-                   [](VariableSetter setter) { return setter == nullptr; }) &&
+                   [](const BoundWrite &setter) { return !setter; }) &&
       "Not all the variable setters have been set");
 
+  // 中文：按稠密访问与稀疏访问各自的布局准备雅可比存储。
   // Reserve the space for data of the jacobian matrix.
   if (marco::runtime::simulation::getOptions().debug) {
     std::cerr << "[KINSOL] Reserving space for the data of the Jacobian matrix"
               << std::endl;
   }
 
-  jacobianMatrixData.resize(scalarEquationsNumber);
+  const bool stream = streamAllPairs();
+  if (stream) {
+    // 中文：全列模式的每个标量行都覆盖所有列；分配或向回调传递指针前须校验全部偏移。
+    // Each flat row has all scalar columns. Verify the offsets before
+    // using this shape for storage or feeding a pointer to any callback.
+    __uint128_t count =
+        __uint128_t(scalarEquationsNumber) * scalarVariablesNumber;
+    if (variableOffsets.size() != variablesDimensions.size() + 1 ||
+        variableOffsets.front() != 0 ||
+        variableOffsets.back() != scalarVariablesNumber ||
+        count > uint64_t(std::numeric_limits<sunindextype>::max()) ||
+        count > std::numeric_limits<size_t>::max() / sizeof(realtype))
+      return false;
+    for (Variable v = 0; v < variablesDimensions.size(); ++v) {
+      __uint128_t width = 1;
+      for (auto extent : variablesDimensions[v]) {
+        width *= extent;
+        if (width > std::numeric_limits<uint64_t>::max())
+          return false;
+      }
+      if (__uint128_t(variableOffsets[v]) + width != variableOffsets[v + 1])
+        return false;
+    }
+  } else {
+    jacobianMatrixData.resize(scalarEquationsNumber);
+  }
+  nonZeroValuesNumber = 0;
 
   // 中文：计划只拥有不可变几何及固定回调/seed 绑定，不保留数值。
   //       完整构造后才发布；耗尽时丢弃计划，不改变矩阵或必需初始化工作。
@@ -693,7 +786,7 @@ bool KINSOLInstance::initialize() {
 
   uint64_t numOfVectorizedEquations = getNumOfVectorizedEquations();
 
-  for (Equation eq = 0; eq < numOfVectorizedEquations; ++eq) {
+  for (Equation eq = 0; !stream && eq < numOfVectorizedEquations; ++eq) {
     std::vector<int64_t> equationIndices;
     getEquationBeginIndices(eq, equationIndices);
 
@@ -705,6 +798,7 @@ bool KINSOLInstance::initialize() {
 
       uint64_t scalarEquationIndex = equationArrayOffset + equationScalarOffset;
 
+      // 中文：确定各行在结构上可能非零的列。
       // Compute the column indexes that may be non-zeros.
       std::vector<JacobianColumn> jacobianColumns =
           computeJacobianColumns(eq, equationIndices.data());
@@ -734,9 +828,14 @@ bool KINSOLInstance::initialize() {
     } while (advanceEquationIndices(equationIndices, equationRanges[eq]));
   }
 
-  // Compute the total amount of non-zero values in the Jacobian Matrix.
-  computeNNZ();
+  // 中文：动态稀疏映射仍须执行原有准备与非零元统计流程。
+  // Dynamic sparse maps retain their original preparation and NNZ passes.
+  if (stream)
+    nonZeroValuesNumber = scalarEquationsNumber * scalarVariablesNumber;
+  else
+    computeNNZ();
 
+  // 中文：在进入数值回调前确定各线程可处理的工作块。
   // Compute the equation chunks for each thread.
   computeThreadChunks();
 
@@ -780,7 +879,7 @@ bool KINSOLInstance::initialize() {
   if (layout && (layout->variables.size() != scalarVariablesNumber ||
                  layout->rows.size() != scalarEquationsNumber))
     layout.reset();
-  if (layout && threadPool.getNumOfThreads() == 1 &&
+  if (layout && activeWorkers() == 1 &&
       charge(scalarEquationsNumber,
              sizeof(std::vector<ImmutableAccessLayout::JacobianEntry>))) {
     layout->evaluations.resize(scalarEquationsNumber);
@@ -822,13 +921,18 @@ bool KINSOLInstance::initialize() {
       }
     }
   }
-  accessLayout = std::move(layout);
+  if (layout) {
+    if (accessLayout)
+      layout->ranges = std::move(accessLayout->ranges);
+    layout->compiled = true;
+    accessLayout = std::move(layout);
+  }
 
   if (scalarBlockPlan) {
     if (scalarBlockRows.size() != scalarEquationsNumber ||
         scalarVariablesNumber != variablesDimensions.size() ||
         scalarEquationsNumber != equationRanges.size()) return false;
-    if (!accessLayout || accessLayout->evaluations.empty() ||
+    if (!hasCompiledAccessLayout() || accessLayout->evaluations.empty() ||
         timedResidualPostprocessor) {
       // 中文：生成核派生于当前精确执行计划；多 worker 或不支持布局必须让计划和生成核同时失效。
       // Generated kernels are derived from this exact execution plan. A
@@ -880,6 +984,21 @@ bool KINSOLInstance::initialize() {
   if (!nonlinearSystem->initialize()) {
     return false;
   }
+  // Keep current_factor's exact-zero policy for complete initial callback
+  // tables that now supply only the reachable coordinate sections.
+  // 只扩展到原完整初始回调表。不改变定时和约束组的 KLU 策略。
+  const bool sectioned =
+      scalarVariablesNumber >= 512 && precomputedAccesses &&
+      !immutableAccessLayoutRequested && timedJacobianFunctions.empty() &&
+      jacobianFunctions.size() == numOfVectorizedEquations &&
+      std::all_of(jacobianFunctions.begin(), jacobianFunctions.end(),
+                  [&](const auto &row) {
+                    return row.size() == variableGetters.size() &&
+                           std::all_of(row.begin(), row.end(),
+                                       [](const auto &v) { return v.first != nullptr; });
+                  });
+  current_factor::attach(nonlinearSystem->linearSolver, scalarVariablesNumber,
+                         nonZeroValuesNumber, sectioned);
 
   initialized = true;
 
@@ -888,6 +1007,15 @@ bool KINSOLInstance::initialize() {
   }
 
   return true;
+}
+
+void KINSOLInstance::invalidateTrialState() {
+  lastSolveWasBlocked = false;
+  scalarBlockIterations = 0;
+  if (nonlinearSystem) {
+    nonlinearSystem->explicitFactorizationValid = false;
+    nonlinearSystem->lastResidualObservation.available = false;
+  }
 }
 
 bool KINSOLInstance::solve() {
@@ -930,16 +1058,49 @@ KINSOLInstance::SolveStatus KINSOLInstance::solveImpl(realtype time,
                                                      bool rollbackOnFailure) {
   if (!initialized && !initialize())
     return SolveStatus::FatalFailure;
-  return (this->*solveEntry)(time, rollbackOnFailure);
+  // 中文：独立调用的快照覆盖生成块和原内核；IDA 已持有更完整的外层事务，
+  // 保留失败 trial 给该 owner，不能在这里吞掉回调异常并另选后端。
+  // Standalone rollback covers generated blocks and the base kernel alike.
+  // IDA owns a more complete transaction: preserve its failed trial and do
+  // not hide a callback exception by trying a different backend.
+  if (!rollbackOnFailure)
+    return (this->*solveEntry)(time);
+  std::vector<double> initialValues;
+  const realtype initialTime = currentTime;
+  if (getNumOfScalarEquations()) {
+    copyVariablesFromMARCO(nonlinearSystem->getVariablesVector());
+    const auto *data = N_VGetArrayPointer(nonlinearSystem->getVariablesVector());
+    initialValues.assign(data, data + scalarVariablesNumber);
+  }
+  SolveStatus status;
+  try {
+    status = (this->*solveEntry)(time);
+  } catch (...) {
+    successfulPoint = nullptr;
+    std::cerr << "[KINSOL] callback exception; restoring standalone solve\n";
+    status = SolveStatus::FatalFailure;
+  }
+  if (status != SolveStatus::Success) {
+    currentTime = initialTime;
+    if (!initialValues.empty()) {
+      std::copy(initialValues.begin(), initialValues.end(),
+                N_VGetArrayPointer(nonlinearSystem->getVariablesVector()));
+      copyVariablesIntoMARCO(nonlinearSystem->getVariablesVector());
+    }
+  }
+  return status;
 }
 
 template <bool Generated>
 // 中文：generated 与基础后端在初始化时选定；数值 miss 还原 warm start，失败 trial 的健康检查仍由 IDA 事务负责。
 // English: Initialization selects generated or base execution; numerical misses restore the
 // warm start, while IDA owns failed-trial health checks.
-KINSOLInstance::SolveStatus KINSOLInstance::solveBody(realtype time,
-                                                    bool rollbackOnFailure) {
+KINSOLInstance::SolveStatus KINSOLInstance::solveBody(realtype time) {
   successfulPoint = nullptr;
+  // 中文：生成块同样开始新trial；准备恢复与普通求解共用同一数值失效入口。
+  // English: Generated blocks start a new trial too. Preparation recovery and
+  // ordinary solves share the same numeric invalidation entry.
+  invalidateTrialState();
   // 中文：IDA 在外层事务恢复局部状态前检查失败 trial；只有独立调用在这个边界自行回滚。
   // IDA inspects the failed trial before its enclosing transaction restores
   // local state. Only standalone calls own the rollback at this boundary.
@@ -1000,24 +1161,9 @@ KINSOLInstance::SolveStatus KINSOLInstance::solveBody(realtype time,
     }
     ++scalarBlockDeclined;
   }
-  std::vector<realtype> initialValues;
-  if (rollbackOnFailure) {
-    const realtype *initialData = N_VGetArrayPointer(variables);
-    initialValues.assign(initialData, initialData + scalarVariablesNumber);
-  }
   nonlinearSystem->setLineSearchEnabled(lineSearchEnabled);
   SparseNonlinearSystem::SolveStatus status = nonlinearSystem->solve(time);
   if (status != SparseNonlinearSystem::SolveStatus::Success) {
-    // 中文：residual/Jacobian 回调会通过普通模型 setter 安装 trial；仅省去成功后的最终复制并不会撤销这些写入。
-    //       失败时必须精确恢复注册未知量。
-    // Residual/Jacobian callbacks install trial values through the ordinary
-    // model setters. Skipping the final success copy alone does not roll
-    // those writes back. Restore exactly the registered unknowns on failure.
-    if (rollbackOnFailure) {
-      std::copy(initialValues.begin(), initialValues.end(),
-                N_VGetArrayPointer(variables));
-      copyVariablesIntoMARCO(variables);
-    }
     return status == SparseNonlinearSystem::SolveStatus::RecoverableFailure
                ? SolveStatus::RecoverableFailure
                : SolveStatus::FatalFailure;
@@ -1061,6 +1207,10 @@ void KINSOLInstance::setQuietErrors(bool enabled) {
 }
 
 bool KINSOLInstance::configureInitializationAnchorScaling(realtype time) {
+  return configureInitializationAnchorScalingImpl(time,true);
+}
+
+bool KINSOLInstance::configureInitializationAnchorScalingImpl(realtype time, bool factorize) {
   // 中文：scaling 锚定在初始化成功点；显式 nominal 优先，缺失时才用固定的
   // max(1, |z0|)，不会随 Newton 试探点漂移。
   // English: Scaling is anchored at the initialized state. Explicit nominals
@@ -1069,6 +1219,11 @@ bool KINSOLInstance::configureInitializationAnchorScaling(realtype time) {
   if (initializationAnchorScalingConfigured) {
     return true;
   }
+  // 中文：timed回调读取facade时间；原内核的时间参数不会自动更新此字段。
+  // 同刻新epoch或非零起点必须使用真实物理时间，而非默认初始零。
+  // Timed callbacks read facade time; the kernel argument does not update it.
+  // A new epoch/nonzero start must use physical time, not the default zero.
+  currentTime=time;
   if (!initialized && !initialize()) {
     return false;
   }
@@ -1078,7 +1233,8 @@ bool KINSOLInstance::configureInitializationAnchorScaling(realtype time) {
   }
   N_Vector variables = nonlinearSystem->getVariablesVector();
   copyVariablesFromMARCO(variables);
-  if (!nonlinearSystem->factorize(time)) {
+  if (factorize ? !nonlinearSystem->factorize(time) :
+      nonlinearSystem->evaluateJacobian(time)!=SparseNonlinearSystem::FactorizationStatus::Success) {
     return false;
   }
   std::vector<double> variableNominals(scalarVariablesNumber, 1);
@@ -1114,6 +1270,40 @@ bool KINSOLInstance::configureInitializationAnchorScaling(realtype time) {
     return false;
   }
   initializationAnchorScalingConfigured = true;
+  return true;
+}
+
+bool KINSOLInstance::visitPreparedJacobianLayout(
+    const PreparedJacobianVisitor &visit) const {
+  if (!initialized || !visit || !hasCompiledAccessLayout() ||
+      accessLayout->variables.size()!=scalarVariablesNumber ||
+      accessLayout->rows.size()!=scalarEquationsNumber) return false;
+  for (const auto &row:accessLayout->rows) {
+    if (row.chunk>=threadEquationsChunks.size() || row.offset>=accessLayout->columns.size())
+      return false;
+    const auto &chunk=threadEquationsChunks[row.chunk];
+    Equation equation=std::get<0>(chunk);
+    const auto &seeds=std::get<3>(chunk);
+    for (const auto &column:accessLayout->columns[row.offset]) {
+      Variable variable=column.first;
+      if (equation>=timedJacobianFunctions.size() ||
+          variable>=timedJacobianFunctions[equation].size()) return false;
+      auto callback=timedJacobianFunctions[equation][variable].first;
+      // A V2 IDA closure uses the already registered timed form exclusively.
+      // 中文：不把普通／未知回调改签名或猜测其调用效果。
+      if (!callback || (equation<jacobianFunctions.size() &&
+          variable<jacobianFunctions[equation].size() && jacobianFunctions[equation][variable].first))
+        return false;
+      auto seed=seeds.find(reinterpret_cast<uintptr_t>(callback));
+      if (seed==seeds.end() && !timedJacobianFunctions[equation][variable].second.empty())
+        return false;
+      uint64_t offset=variableOffsets[variable]+
+          getVariableFlatIndex(variablesDimensions[variable],column.second);
+      if (offset>=scalarVariablesNumber ||
+          !visit(row.offset,equation,row.indices,offset,variable,column.second,callback,
+                 seed==seeds.end()?nullptr:seed->second.data())) return false;
+    }
+  }
   return true;
 }
 
@@ -1188,7 +1378,7 @@ uint64_t KINSOLInstance::getLastNonlinearIterations() const {
 bool KINSOLInstance::prepareScalarBlockSolver() {
   if (scalarBlockPrepared) return scalarBlockSolver != nullptr;
   scalarBlockPrepared = true;
-  if (!scalarBlockPlan || !scalarBlockBudget || !accessLayout ||
+  if (!scalarBlockPlan || !scalarBlockBudget || !hasCompiledAccessLayout() ||
       accessLayout->evaluations.empty() || timedResidualPostprocessor)
     return false;
   auto install = [this](const std::vector<double> &values) {
@@ -1223,10 +1413,8 @@ bool KINSOLInstance::prepareScalarBlockSolver() {
           ++scalarResidualCalls;
         auto timed = equation < timedResidualFunctions.size()
                          ? timedResidualFunctions[equation] : nullptr;
-        return invokeScalarBlockCallback([&] {
-          return timed ? timed(currentTime, entry.indices.data())
-                       : residualFunctions[equation](entry.indices.data());
-        });
+        return timed ? timed(currentTime, entry.indices.data())
+                     : residualFunctions[equation](entry.indices.data());
       },
       [this, rowEntry](uint32_t row, uint32_t column,
                        const std::vector<double> &) {
@@ -1238,13 +1426,11 @@ bool KINSOLInstance::prepareScalarBlockSolver() {
           if (marco::runtime::simulation::getOptions().profiling)
             ++scalarJacobianCalls;
           const auto &indices = accessLayout->columns[row][i].second;
-          return invokeScalarBlockCallback([&] {
-            return binding.timedCallback
-                ? binding.timedCallback(currentTime, entry.indices.data(),
-                      indices.data(), 0.0, memoryPoolId, binding.seeds)
-                : binding.callback(entry.indices.data(), indices.data(),
-                                    memoryPoolId, binding.seeds);
-          });
+          return binding.timedCallback
+              ? binding.timedCallback(currentTime, entry.indices.data(),
+                    indices.data(), 0.0, memoryPoolId, binding.seeds)
+              : binding.callback(entry.indices.data(), indices.data(),
+                                  memoryPoolId, binding.seeds);
         }
         // 中文：该位置不属于完整认证访问关系。
         return 0.0; // Absent from the complete certified access relation.
@@ -1252,10 +1438,8 @@ bool KINSOLInstance::prepareScalarBlockSolver() {
   if (scalarBlockSolver && !scalarExplicitValues.empty())
     scalarBlockSolver->setExplicitValues(
         [this, rowEntry](uint32_t row, const std::vector<double> &) {
-          return invokeScalarBlockCallback([&] {
-            return scalarExplicitValues[row](currentTime,
-                                              rowEntry(row).indices.data());
-          });
+          return scalarExplicitValues[row](currentTime,
+                                           rowEntry(row).indices.data());
         });
   if (scalarBlockSolver && !scalarBlockSolver->setScaling(
           nonlinearSystem->getVariableScale(), nonlinearSystem->getResidualScale()))
@@ -1288,11 +1472,13 @@ int KINSOLInstance::residualFunction(N_Vector variables, N_Vector residuals,
   realtype *rval = N_VGetArrayPointer(residuals);
   auto *instance = static_cast<KINSOLInstance *>(userData);
 
+  // 中文：残差通过模型存储取值，求值前必须同步当前迭代点。
   // Copy the values of the variables and derivatives provided by KINSOL into
   // the variables owned by MARCO, so that the residual functions operate on
   // the current iteration values.
   instance->copyVariablesIntoMARCO(variables);
 
+  // 中文：向量方程只填入其负责的标量残差槽。
   // For every vectorized equation, set the residual values of the variables
   // it writes into.
   KINSOL_PROFILER_RESIDUALS_START
@@ -1356,7 +1542,24 @@ int KINSOLInstance::jacobianMatrix(N_Vector variables, N_Vector residuals,
 
   realtype *jacobian = SUNSparseMatrix_Data(jacobianMatrix);
   auto *instance = static_cast<KINSOLInstance *>(userData);
+  auto *rowPtrs = SUNSparseMatrix_IndexPointers(jacobianMatrix);
+  auto *columnIndices = SUNSparseMatrix_IndexValues(jacobianMatrix);
+  const bool stream = instance->streamAllPairs();
+  if (stream) {
+    const auto rows = instance->scalarEquationsNumber;
+    const auto width = instance->scalarVariablesNumber;
+    if (!jacobian || !rowPtrs || !columnIndices ||
+        SUNSparseMatrix_SparseType(jacobianMatrix) != CSR_MAT ||
+        uint64_t(SUNSparseMatrix_Rows(jacobianMatrix)) != rows ||
+        uint64_t(SUNSparseMatrix_Columns(jacobianMatrix)) != width ||
+        uint64_t(SUNSparseMatrix_NNZ(jacobianMatrix)) !=
+            instance->nonZeroValuesNumber)
+      return KIN_SYSFUNC_FAIL;
+    for (uint64_t i = 0; i <= rows; ++i)
+      rowPtrs[i] = static_cast<sunindextype>(i * width);
+  }
 
+  // 中文：雅可比回调必须读取本轮迭代值，不能沿用上次残差求值留下的模型状态。
   // Copy the values of the variables and derivatives provided by KINSOL into
   // the variables owned by MARCO, so that the jacobian functions operate on
   // the current iteration values.
@@ -1371,7 +1574,7 @@ int KINSOLInstance::jacobianMatrix(N_Vector variables, N_Vector residuals,
           uint64_t scalarEquationIndex) {
         assert(scalarEquationIndex < instance->getNumOfScalarEquations());
 
-        if (instance->accessLayout &&
+        if (instance->hasCompiledAccessLayout() &&
             !instance->accessLayout->evaluations.empty()) {
           const auto &bindings =
               instance->accessLayout->evaluations[scalarEquationIndex];
@@ -1396,27 +1599,10 @@ int KINSOLInstance::jacobianMatrix(N_Vector variables, N_Vector residuals,
           return;
         }
 
-        // Compute the column indexes that may be non-zeros.
-        std::vector<JacobianColumn> transientColumns;
-        if (!instance->accessLayout)
-          transientColumns =
-              instance->computeJacobianColumns(eq, equationIndices.data());
-        const auto &jacobianColumns = instance->accessLayout
-            ? instance->accessLayout->columns[scalarEquationIndex]
-            : transientColumns;
-
-        // For every scalar variable with respect to which the equation must be
-        // partially differentiated.
-        for (size_t i = 0, e = jacobianColumns.size(); i < e; ++i) {
-          const JacobianColumn &column = jacobianColumns[i];
-          Variable variable = column.first;
-          const auto &variableIndices = column.second;
-
-          uint64_t variableArrayOffset = instance->variableOffsets[variable];
-
-          uint64_t variableScalarOffset = getVariableFlatIndex(
-              instance->variablesDimensions[variable], column.second);
-
+        // 中文：偏导入口与种子存储必须成对解析；全列模式下同一变量的各坐标共享该绑定。
+        // Resolve a real callback and its seed storage together. In the
+        // all-pairs case these are invariant across one variable's axes.
+        auto bind = [&](Variable variable) {
           auto jacobianFunction =
               eq < instance->jacobianFunctions.size() &&
                       variable < instance->jacobianFunctions[eq].size()
@@ -1435,70 +1621,105 @@ int KINSOLInstance::jacobianMatrix(N_Vector variables, N_Vector residuals,
           assert((jacobianFunction != nullptr ||
                   timedJacobianFunction != nullptr) &&
                  "Missing Jacobian callback");
-          uintptr_t seedKey = jacobianFunction != nullptr
-                                  ? reinterpret_cast<uintptr_t>(
-                                        jacobianFunction)
-                                  : reinterpret_cast<uintptr_t>(
-                                        timedJacobianFunction);
+          uintptr_t seedKey =
+              jacobianFunction != nullptr
+                  ? reinterpret_cast<uintptr_t>(jacobianFunction)
+                  : reinterpret_cast<uintptr_t>(timedJacobianFunction);
           auto seedsMapIt = jacobianSeedsMap.find(seedKey);
           const uint64_t *seedsPtr = nullptr;
 
           if (seedsMapIt != jacobianSeedsMap.end()) {
             seedsPtr = seedsMapIt->second.data();
           }
+          return [&, timedJacobianFunction, jacobianFunction,
+                  seedsPtr](const uint64_t *indices) {
+            if (marco::runtime::simulation::getOptions().profiling)
+              ++instance->scalarJacobianCalls;
+            return timedJacobianFunction
+                       ? timedJacobianFunction(
+                             instance->currentTime, equationIndices.data(),
+                             indices, 0.0, instance->memoryPoolId, seedsPtr)
+                       : jacobianFunction(equationIndices.data(), indices,
+                                          instance->memoryPoolId, seedsPtr);
+          };
+        };
+        if (stream) {
+          const auto base =
+              scalarEquationIndex * instance->scalarVariablesNumber;
+          fillAllPairsRow(instance->variablesDimensions,
+                          instance->variableOffsets, bind, columnIndices + base,
+                          jacobian + base);
+          return;
+        }
 
-          if (marco::runtime::simulation::getOptions().profiling)
-            ++instance->scalarJacobianCalls;
-          auto jacobianFunctionResult = timedJacobianFunction != nullptr
-              ? timedJacobianFunction(
-                    instance->currentTime, equationIndices.data(),
-                    variableIndices.data(), 0.0, instance->memoryPoolId,
-                    seedsPtr)
-              : jacobianFunction(equationIndices.data(),
-                                 variableIndices.data(),
-                                 instance->memoryPoolId, seedsPtr);
+        // 中文：仅按结构上可能非零的列安排偏导求值。
+        // Compute the column indexes that may be non-zeros.
+        std::vector<JacobianColumn> transientColumns;
+        if (!instance->hasCompiledAccessLayout())
+          transientColumns =
+              instance->computeJacobianColumns(eq, equationIndices.data());
+        const auto &jacobianColumns =
+            instance->hasCompiledAccessLayout()
+                ? instance->accessLayout->columns[scalarEquationIndex]
+                : transientColumns;
 
-          instance->jacobianMatrixData[scalarEquationIndex][i].second =
-              jacobianFunctionResult;
+        // 中文：对当前行关联的各标量变量分别求偏导。
+        // For every scalar variable with respect to which the equation must be
+        // partially differentiated.
+        for (size_t i = 0, e = jacobianColumns.size(); i < e; ++i) {
+          const JacobianColumn &column = jacobianColumns[i];
+          Variable variable = column.first;
+          const auto &variableIndices = column.second;
 
-          auto index = static_cast<sunindextype>(variableArrayOffset +
-                                                 variableScalarOffset);
+          uint64_t variableArrayOffset = instance->variableOffsets[variable];
 
-          instance->jacobianMatrixData[scalarEquationIndex][i].first = index;
+          uint64_t variableScalarOffset = getVariableFlatIndex(
+              instance->variablesDimensions[variable], column.second);
+
+          double value = bind(variable)(variableIndices.data());
+          instance->jacobianMatrixData[scalarEquationIndex][i] = {
+              static_cast<sunindextype>(variableArrayOffset +
+                                        variableScalarOffset),
+              value};
         }
       });
 
-  // Move the partial derivatives into the SUNDIALS sparse matrix.
-  sunindextype *rowPtrs = SUNSparseMatrix_IndexPointers(jacobianMatrix);
-  sunindextype *columnIndices = SUNSparseMatrix_IndexValues(jacobianMatrix);
-
-  sunindextype offset = 0;
-  *rowPtrs++ = offset;
-
-  for (const auto &row : instance->jacobianMatrixData) {
-    offset += static_cast<sunindextype>(row.size());
+  if (stream) {
+    // 中文：回调全部执行后统一核验有限性，整份雅可比合格前不得分解或发表任一行。
+    // Keep the all-callbacks-before-validation rule. The solver cannot
+    // factor or publish a row unless the whole Jacobian is finite.
+    if (!std::all_of(jacobian, jacobian + instance->nonZeroValuesNumber,
+                     [](realtype x) { return std::isfinite(x); }))
+      return KIN_SYSFUNC_FAIL;
+  } else {
+    sunindextype offset = 0;
     *rowPtrs++ = offset;
 
-    for (const auto &column : row) {
-      // 中文：AD callback 的非有限值是结构/数值函数失败，必须在写入 SUNMatrix 时
-      // 立即上报，不能让 KLU 接收污染矩阵后给出误导性收敛错误。
-      // English: A non-finite AD callback value is a structural/numerical
-      // function failure and is reported before KLU receives a contaminated
-      // matrix and emits a misleading convergence error.
-      if (!std::isfinite(column.second)) {
-        return KIN_SYSFUNC_FAIL;
-      }
-      *columnIndices++ = column.first;
-      *jacobian++ = column.second;
-    }
-  }
+    for (const auto &row : instance->jacobianMatrixData) {
+      offset += static_cast<sunindextype>(row.size());
+      *rowPtrs++ = offset;
 
-  assert(rowPtrs == SUNSparseMatrix_IndexPointers(jacobianMatrix) +
-                        instance->getNumOfScalarEquations() + 1);
-  assert(columnIndices == SUNSparseMatrix_IndexValues(jacobianMatrix) +
-                              instance->nonZeroValuesNumber);
-  assert(jacobian ==
-         SUNSparseMatrix_Data(jacobianMatrix) + instance->nonZeroValuesNumber);
+      for (const auto &column : row) {
+        // 中文：AD callback 的非有限值是结构/数值函数失败，必须在写入 SUNMatrix
+        // 时 立即上报，不能让 KLU 接收污染矩阵后给出误导性收敛错误。 English: A
+        // non-finite AD callback value is a structural/numerical function
+        // failure and is reported before KLU receives a contaminated matrix and
+        // emits a misleading convergence error.
+        if (!std::isfinite(column.second)) {
+          return KIN_SYSFUNC_FAIL;
+        }
+        *columnIndices++ = column.first;
+        *jacobian++ = column.second;
+      }
+    }
+
+    assert(rowPtrs == SUNSparseMatrix_IndexPointers(jacobianMatrix) +
+                          instance->getNumOfScalarEquations() + 1);
+    assert(columnIndices == SUNSparseMatrix_IndexValues(jacobianMatrix) +
+                                instance->nonZeroValuesNumber);
+    assert(jacobian == SUNSparseMatrix_Data(jacobianMatrix) +
+                           instance->nonZeroValuesNumber);
+  }
 
   KINSOL_PROFILER_PARTIAL_DERIVATIVES_STOP
 
@@ -1563,9 +1784,15 @@ uint64_t KINSOLInstance::getVariableRank(Variable variable) const {
 void KINSOLInstance::iterateAccessedArrayVariables(
     Equation equation, std::function<void(Variable)> callback) const {
   if (precomputedAccesses) {
-    for (const auto &access : variableAccesses[equation]) {
-      callback(access.first);
-    }
+    std::set<Variable> visited;
+    if (equation < variableAccesses.size())
+      for (const auto &access : variableAccesses[equation])
+        if (visited.insert(access.first).second)
+          callback(access.first);
+    if (accessLayout && equation < accessLayout->ranges.size())
+      for (const auto &access : accessLayout->ranges[equation])
+        if (visited.insert(access.first).second)
+          callback(access.first);
   } else {
     uint64_t numOfArrayVariables = getNumOfArrayVariables();
 
@@ -1575,6 +1802,7 @@ void KINSOLInstance::iterateAccessedArrayVariables(
   }
 }
 
+// 中文：方程索引确定雅可比行，访问关系确定要写入的列和对应的求导变量。
 /// Determine which of the columns of the current Jacobian row has to be
 /// populated, and with respect to which variable the partial derivative has
 /// to be performed. The row is determined by the indices of the equation.
@@ -1584,6 +1812,7 @@ KINSOLInstance::computeJacobianColumns(Equation eq,
   std::set<JacobianColumn> uniqueColumns;
 
   if (precomputedAccesses) {
+    if (eq < variableAccesses.size()) {
     for (const auto &access : variableAccesses[eq]) {
       Variable variable = access.first;
       AccessFunction accessFunction = access.second;
@@ -1613,6 +1842,23 @@ KINSOLInstance::computeJacobianColumns(Equation eq,
 
       uniqueColumns.insert({variable, variableIndices});
     }
+    }
+    // 中文：范围登记沿用编译器的块内坐标，和映射列一起去重。它可包含
+    // 结构外零项，但不能遗漏真实列；数值仍由同一个实际Jacobian回调计算。
+    // Range registrations use the compiler's block-local coordinates and are
+    // deduplicated with mapped columns. They may include structural zeros but
+    // cannot omit real columns; the same actual Jacobian callback computes values.
+    if (accessLayout && eq < accessLayout->ranges.size())
+      for (const auto &[variable, range] : accessLayout->ranges[eq])
+        for (auto it = MultidimensionalRangeIterator::begin(range),
+                  end = MultidimensionalRangeIterator::end(range);
+             it != end; ++it) {
+          std::vector<uint64_t> coordinates(range.size());
+          const int64_t *current = *it;
+          for (size_t axis = 0; axis < range.size(); ++axis)
+            coordinates[axis] = static_cast<uint64_t>(current[axis]);
+          uniqueColumns.insert({variable, std::move(coordinates)});
+        }
   } else {
     for (size_t variableIndex = 0, e = getNumOfArrayVariables();
          variableIndex < e; ++variableIndex) {
@@ -1639,6 +1885,7 @@ KINSOLInstance::computeJacobianColumns(Equation eq,
   return {uniqueColumns.begin(), uniqueColumns.end()};
 }
 
+// 中文：预先统计雅可比潜在非零元并记录列号，避免数值求值时重复发现结构。
 /// Compute the number of non-zero values in the Jacobian Matrix. Also
 /// compute the column indexes of all non-zero values in the Jacobian Matrix.
 /// This allows to avoid the recomputation of such indexes during the
@@ -1648,6 +1895,7 @@ void KINSOLInstance::computeNNZ() {
   std::vector<int64_t> equationIndices;
 
   for (size_t eq = 0; eq < getNumOfVectorizedEquations(); ++eq) {
+    // 中文：按每个向量方程自己的多维行域展开。
     // Initialize the multidimensional interval of the vector equation.
     uint64_t equationRank = equationRanges[eq].size();
     equationIndices.resize(equationRank);
@@ -1658,8 +1906,10 @@ void KINSOLInstance::computeNNZ() {
       equationIndices[i] = beginIndex;
     }
 
+    // 中文：行计数以实际的标量方程为单位。
     // For every scalar equation in the vector equation.
     do {
+      // 中文：潜在非零列由当前行的坐标决定。
       // Compute the column indexes that may be non-zeros
       nonZeroValuesNumber +=
           computeJacobianColumns(eq, equationIndices.data()).size();
@@ -1669,7 +1919,7 @@ void KINSOLInstance::computeNNZ() {
 }
 
 void KINSOLInstance::computeThreadChunks() {
-  unsigned int numOfThreads = threadPool.getNumOfThreads();
+  const unsigned numOfThreads = activeWorkers();
 
   int64_t chunksFactor =
       std::max<int64_t>(1, getOptions().equationsChunksFactor);
@@ -1680,6 +1930,7 @@ void KINSOLInstance::computeThreadChunks() {
 
   size_t chunkSize = (numOfScalarEquations + numOfChunks - 1) / numOfChunks;
 
+  // 中文：只有全部下标已分配的向量方程才计入已处理前缀。
   // The number of vectorized equations whose indices have been completely
   // assigned.
   uint64_t processedEquations = 0;
@@ -1688,7 +1939,9 @@ void KINSOLInstance::computeThreadChunks() {
     Equation equation = processedEquations;
     uint64_t equationFlatSize = getEquationFlatSize(equation);
     uint64_t equationFlatIndex = 0;
+    const size_t familyBegin = threadEquationsChunks.size();
 
+    // 中文：每块限制在当前向量方程的行域内。
     // Divide the ranges into chunks.
     while (equationFlatIndex < equationFlatSize) {
       uint64_t beginFlatIndex = equationFlatIndex;
@@ -1711,35 +1964,39 @@ void KINSOLInstance::computeThreadChunks() {
 
       JacobianSeedsMap jacobianSeedsMap;
 
-      // 中文：普通和 timed Jacobian 共享 chunk-local AD seed pool，但键必须是
-      // 实际被调用的函数地址，避免 timed-only 方程错误复用空键。
-      // English: Ordinary and timed Jacobians share the chunk-local AD seed
-      // pool, keyed by the callback that will actually run so timed-only
-      // equations cannot alias a null key.
-      iterateAccessedArrayVariables(equation, [&](Variable variable) {
-        uintptr_t jacobianFunction = 0;
-        const std::vector<uint64_t> *seedSizes = nullptr;
-        if (equation < jacobianFunctions.size() &&
-            variable < jacobianFunctions[equation].size() &&
-            jacobianFunctions[equation][variable].first != nullptr) {
-          jacobianFunction = reinterpret_cast<uintptr_t>(
-              jacobianFunctions[equation][variable].first);
-          seedSizes = &jacobianFunctions[equation][variable].second;
-        } else if (equation < timedJacobianFunctions.size() &&
-                   variable < timedJacobianFunctions[equation].size()) {
-          jacobianFunction = reinterpret_cast<uintptr_t>(
-              timedJacobianFunctions[equation][variable].first);
-          seedSizes = &timedJacobianFunctions[equation][variable].second;
-        }
-        assert(jacobianFunction != 0 && seedSizes != nullptr);
+      // Consecutive rounds use the same worker for the same family.
+      // Copy only immutable handles. A callback's seed storage belongs to
+      // one worker, regardless of equationsChunksFactor.
+      // 同一族内各 worker 只领一次工作区。下一轮的块仅借用 ID。
+      const size_t next = threadEquationsChunks.size();
+      if (next - familyBegin >= numOfThreads) {
+        jacobianSeedsMap = std::get<3>(threadEquationsChunks[next - numOfThreads]);
+      } else {
+        iterateAccessedArrayVariables(equation, [&](Variable variable) {
+          uintptr_t jacobianFunction = 0;
+          const std::vector<uint64_t> *seedSizes = nullptr;
+          if (equation < jacobianFunctions.size() &&
+              variable < jacobianFunctions[equation].size() &&
+              jacobianFunctions[equation][variable].first != nullptr) {
+            jacobianFunction = reinterpret_cast<uintptr_t>(
+                jacobianFunctions[equation][variable].first);
+            seedSizes = &jacobianFunctions[equation][variable].second;
+          } else if (equation < timedJacobianFunctions.size() &&
+                     variable < timedJacobianFunctions[equation].size()) {
+            jacobianFunction = reinterpret_cast<uintptr_t>(
+                timedJacobianFunctions[equation][variable].first);
+            seedSizes = &timedJacobianFunctions[equation][variable].second;
+          }
+          assert(jacobianFunction != 0 && seedSizes != nullptr);
 
-        for (const auto &seedSize : *seedSizes) {
-          MemoryPool &memoryPool =
-              MemoryPoolManager::getInstance().get(memoryPoolId);
-          uint64_t seedId = memoryPool.create(seedSize);
-          jacobianSeedsMap[jacobianFunction].push_back(seedId);
-        }
-      });
+          for (const auto &seedSize : *seedSizes) {
+            MemoryPool &memoryPool =
+                MemoryPoolManager::getInstance().get(memoryPoolId);
+            uint64_t seedId = memoryPool.create(seedSize);
+            jacobianSeedsMap[jacobianFunction].push_back(seedId);
+          }
+        });
+      }
 
       threadEquationsChunks.emplace_back(equation, std::move(beginIndices),
                                          std::move(endIndices),
@@ -1762,7 +2019,7 @@ void KINSOLInstance::copyVariablesFromMARCO(N_Vector variables) {
   KINSOL_PROFILER_COPY_VARS_FROM_MARCO_START
 
   realtype *varsPtr = N_VGetArrayPointer(variables);
-  if (accessLayout && !marco::runtime::simulation::getOptions().debug) {
+  if (hasCompiledAccessLayout() && !marco::runtime::simulation::getOptions().debug) {
     for (const auto &entry : accessLayout->variables)
       varsPtr[entry.offset] = variableGetters[entry.variable](entry.indices.data());
     KINSOL_PROFILER_COPY_VARS_FROM_MARCO_STOP
@@ -1808,7 +2065,7 @@ void KINSOLInstance::copyVariablesIntoMARCO(N_Vector variables) {
   KINSOL_PROFILER_COPY_VARS_INTO_MARCO_START
 
   realtype *varsPtr = N_VGetArrayPointer(variables);
-  if (accessLayout && !marco::runtime::simulation::getOptions().debug) {
+  if (hasCompiledAccessLayout() && !marco::runtime::simulation::getOptions().debug) {
     for (const auto &entry : accessLayout->variables) {
       double value = varsPtr[entry.offset];
       variableSetters[entry.variable](value, entry.indices.data());
@@ -1862,9 +2119,7 @@ void KINSOLInstance::equationsParallelIteration(
                        const JacobianSeedsMap &jacobianSeedsMap,
                        uint64_t scalarEquationIndex)>
         processFn) {
-  // Shard the work among multiple threads.
-  unsigned int numOfThreads = threadPool.getNumOfThreads();
-  std::atomic_size_t chunkIndex = 0;
+  const unsigned numOfThreads = activeWorkers();
   const auto &simulationOptions = marco::runtime::simulation::getOptions();
   bool collectStats = simulationOptions.debug || simulationOptions.profiling;
   std::vector<::marco::runtime::profiling::ParallelThreadWorkStats> threadWork(
@@ -1872,11 +2127,12 @@ void KINSOLInstance::equationsParallelIteration(
   std::vector<std::thread::id> threadIds(collectStats ? numOfThreads : 0);
 
   auto job = [&](unsigned int thread) {
+      if (thread >= numOfThreads) return;
       if (collectStats) {
         threadIds[thread] = std::this_thread::get_id();
       }
 
-      if (numOfThreads == 1 && accessLayout) {
+      if (numOfThreads == 1 && hasCompiledAccessLayout()) {
         size_t lastChunk = threadEquationsChunks.size();
         for (const auto &row : accessLayout->rows) {
           const auto &chunk = threadEquationsChunks[row.chunk];
@@ -1891,9 +2147,8 @@ void KINSOLInstance::equationsParallelIteration(
         return;
       }
 
-      size_t assignedChunk;
-
-      while ((assignedChunk = chunkIndex++) < threadEquationsChunks.size()) {
+      for (size_t assignedChunk = thread; assignedChunk < threadEquationsChunks.size();
+           assignedChunk += numOfThreads) {
         if (collectStats) {
           ++threadWork[thread].chunks;
         }
@@ -1932,29 +2187,10 @@ void KINSOLInstance::equationsParallelIteration(
       }
   };
 
-  if (numOfThreads == 1) {
-    // 中文：单 worker 使用调用线程及其 TLS，保持相同 chunk 和 seed，只省去逐回调队列交接。
-    // A single worker uses the caller's thread (and TLS). Keep exactly the
-    // same chunks and seeds, without a queue hand-off for each callback.
-#ifdef THREADS_ENABLE
-    try {
-      job(0);
-    } catch (...) {
-      // 中文：原 worker 线程的未捕获异常也会终止，保持原语义。
-      // An uncaught exception on the former worker thread terminated too.
-      std::terminate();
-    }
-#else
-    // 中文：未启用线程时 ThreadPool::async 传播异常。
-    // ThreadPool::async propagates exceptions in non-threaded builds.
+  if (threadPool)
+    runSolverWorkers(*threadPool, job);
+  else
     job(0);
-#endif
-  } else {
-    for (unsigned int thread = 0; thread < numOfThreads; ++thread) {
-      threadPool.async([&, thread]() { job(thread); });
-    }
-    threadPool.wait();
-  }
 
   if (simulationOptions.debug) {
     printParallelIterationStats(kind, threadWork, threadIds);

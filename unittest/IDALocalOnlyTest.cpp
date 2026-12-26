@@ -1,5 +1,6 @@
 #include "marco/Runtime/Solvers/IDA/Instance.h"
 #include "marco/Runtime/Solvers/IDA/Options.h"
+#include "marco/Runtime/Solvers/KINSOL/Options.h"
 #include "marco/Runtime/Multithreading/Options.h"
 #include "gtest/gtest.h"
 #include <cmath>
@@ -26,6 +27,9 @@ void setSecond(double value, const uint64_t *) { secondValue = value; }
 void pointAccess(const int64_t *, uint64_t *result) { result[0] = 0; }
 double firstResidual(double time, const int64_t *) {
   return firstValue - time;
+}
+double distantRoot(double time, const int64_t *) {
+  return firstValue - 125000 * (time - 2);
 }
 double secondResidual(double time, const int64_t *) {
   return failSecond && time > 2
@@ -115,6 +119,37 @@ TEST(IDALocalOnlyTest, LateLocalFailurePreservesAcceptedValuesAndTime) {
   EXPECT_DOUBLE_EQ(instance.getCurrentTime(), 2);
   EXPECT_DOUBLE_EQ(firstValue, 2);
   EXPECT_DOUBLE_EQ(secondValue, 4);
+}
+
+TEST(IDALocalOnlyTest, LocalConstraintsHonorRequestedNewtonBound) {
+  OptionsGuard optionsGuard;
+  getOptions().equidistantTimeGrid = true;
+  struct RestoreKinsolOptions {
+    kinsol::Options saved = kinsol::getOptions();
+    ~RestoreKinsolOptions() { kinsol::getOptions() = saved; }
+  } kinsolOptions;
+
+  for (double bound : {0., 1., 1e8}) {
+    SCOPED_TRACE(bound);
+    kinsol::getOptions().maxNewtonStep = bound;
+    firstValue = 0;
+    IDAInstance instance;
+    instance.setStartTime(2);
+    instance.setEndTime(2.25);
+    instance.setTimeStep(0.25);
+    addLocalGroup(instance, 1, getFirst, setFirst, distantRoot);
+    ASSERT_TRUE(instance.initialize());
+
+    if (bound == 1e8) {
+      ASSERT_TRUE(instance.step());
+      EXPECT_DOUBLE_EQ(instance.getCurrentTime(), 2.25);
+      EXPECT_NEAR(firstValue, 31250, 1e-10);
+    } else {
+      EXPECT_FALSE(instance.step());
+      EXPECT_DOUBLE_EQ(instance.getCurrentTime(), 2);
+      EXPECT_DOUBLE_EQ(firstValue, 0);
+    }
+  }
 }
 
 TEST(IDALocalOnlyTest, FailedTrialConditionIsInspectedBeforeOwnerRollback) {
